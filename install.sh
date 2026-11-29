@@ -12,7 +12,7 @@ for browser in google-chrome chromium; do
     "$ROOT/native-messaging/com.matthew.tvcast.json" > "$dir/com.matthew.tvcast.json"
 done
 cat <<MSG
-tvcast instalado.
+Señal instalado. El comando disponible es tvcast.
 
 Extensión de Chrome:
 1. Abrí chrome://extensions
