@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Enviar a TV",
+  "version": "1.3.1",
+  "description": "Detecta los videos y streams de cada pestana y los envia a las TVs de tu red.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmrgV/dc8nzaSb0hL4Fztx8yKPHTrhSTGgHADwNt94A2TJrAr5koNcKiiwXJsW+nKpO5bUEwxFp6JLwa0gsdKczFWR8UKje2unh9YnVe4gl/Go6ceNpcFso57LMNj5rdg6eGl+7jnnjfH9PguetS5URMTztUP86WdcejUx2gJISz+3qpkHf8cTwKs2km2yCS6JT3LAR+BElxS7dSoA2qwqXLdsdrE+FwUroEcyVQYNjozo2w7JqBWOLti2JORecu+suCEvuRSsFONckVfWsBTJ0F2HZOkUIweFtI9w0MluZu4eiY+/FiQBC8hTateDLpjh736wnXrZOUwtV7CrP/r2QIDAQAB",
+  "permissions": [
+    "webRequest",
+    "nativeMessaging",
+    "contextMenus",
+    "tabs",
+    "storage",
+    "notifications"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Enviar a TV",
+    "default_popup": "popup.html"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

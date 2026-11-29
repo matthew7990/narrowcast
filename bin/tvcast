@@ -1,0 +1,2628 @@
+#!/usr/bin/env python3
+"""tvcast - send content to, and control, the TVs on the local network.
+
+Content goes over DLNA/UPnP (the TV pulls it from a small HTTP server on this
+machine, or straight from a public URL). Power, navigation and apps use the
+Samsung remote API. Only the Python standard library is used.
+
+  tvcast scan                     find TVs on the LAN and remember them
+  tvcast list [--json]            known TVs and whether they are online
+  tvcast play <file|url> [--tv N] send a file or a page/video URL to a TV
+                                  (--stream --header 'K: V' --title T: raw stream with its headers)
+  tvcast pause|resume|stop        playback control
+  tvcast seek <HH:MM:SS|seconds>
+  tvcast volume <0-100|+N|-N>     set or nudge the volume
+  tvcast mute
+  tvcast status [--json]          everything the menu bar needs, in one call
+  tvcast power on|off             wake-on-LAN / power key
+  tvcast key <KEY_...>            remote control key (KEY_HOME, KEY_UP, ...)
+  tvcast app <youtube|netflix|prime|disney|browser|id>
+  tvcast name <tv> <alias>        give a TV a friendly name (two identical models)
+  tvcast pick [--tv N]            choose a file in a dialog and send it
+  tvcast clip [--tv N]            send whatever is on the clipboard (link, path or image)
+  tvcast serve                    (internal) the media server
+
+Use --tv <name part> or --all to pick the target (default: the only TV, or the
+last one used).
+"""
+import argparse
+import base64
+import collections
+import concurrent.futures
+import fcntl
+import glob
+import gzip
+import hashlib
+import html
+import http.client
+import http.server
+import ipaddress
+import json
+import mimetypes
+import os
+import random
+import re
+import secrets
+import select
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "tvcast")
+TVS_FILE = os.path.join(STATE, "tvs.json")
+REG_FILE = os.path.join(STATE, "media.json")
+SUBS_DIR = os.path.join(STATE, "subs")
+SERVER_PORT = int(os.environ.get("TVCAST_PORT", "8765"))
+VAAPI_DEVICE = (sorted(glob.glob("/dev/dri/renderD*")) or [""])[0]
+FFMPEG_LOG = os.path.join(STATE, "ffmpeg.log")
+WATCH_FILE = os.path.join(STATE, "watch.json")
+WATCH_LOG = os.path.join(STATE, "watch.log")
+WATCH_POLL = 2
+WATCH_DEADLINE = 30 * 60
+RESUME_REWIND = 2
+LOAD_GRACE = 25
+STALL_SECS = 30
+TERMINAL_WATCH = ("cancelled", "expired", "ended", "failed")
+_VAAPI = None
+
+
+def have_vaapi():
+    global _VAAPI
+    if not os.environ.get("TVCAST_VAAPI") or os.environ.get("TVCAST_NO_VAAPI"):
+        return False
+    if _VAAPI is None:
+        _VAAPI = bool(VAAPI_DEVICE) and os.access(VAAPI_DEVICE, os.R_OK | os.W_OK)
+        if _VAAPI:
+            try:
+                out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                                     capture_output=True, text=True, timeout=10).stdout
+                _VAAPI = "h264_vaapi" in out
+            except Exception:
+                _VAAPI = False
+    return _VAAPI
+APPS = {
+    "youtube": "111299001912",
+    "netflix": "11101200001",
+    "prime": "3201512006785",
+    "disney": "3201901017640",
+    "spotify": "3201606009684",
+    "browser": "org.tizen.browser",
+}
+UPNP_NS = {"u": "urn:schemas-upnp-org:device-1-0"}
+
+os.makedirs(STATE, exist_ok=True)
+os.makedirs(SUBS_DIR, exist_ok=True)
+
+
+# ------------------------------------------------------------------ storage
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def registry_write(fn):
+    lock = open(REG_FILE + ".lock", "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        reg = load(REG_FILE, {})
+        result = fn(reg)
+        if result is not None:
+            reg = result
+        save(REG_FILE, reg)
+        return result
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def registry_mark_live(token):
+    def mark(reg):
+        if token in reg:
+            reg[token]["live"] = True
+        return reg
+    try:
+        registry_write(mark)
+    except OSError:
+        pass
+
+
+def tvs():
+    return load(TVS_FILE, {"tvs": [], "last": ""})
+
+
+# ------------------------------------------------------------------ watch state
+
+def watch_load():
+    try:
+        with open(WATCH_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        return {"version": 1, "sessions": {}}
+    if not isinstance(data, dict):
+        return {"version": 1, "sessions": {}}
+    data.setdefault("version", 1)
+    data.setdefault("sessions", {})
+    return data
+
+
+def watch_save(data):
+    tmp = WATCH_FILE + ".tmp." + str(os.getpid()) + "." + secrets.token_hex(4)
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, WATCH_FILE)
+
+
+def watch_update(fn):
+    lock = open(WATCH_FILE + ".lock", "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = watch_load()
+        result = fn(data)
+        watch_save(data)
+        return result
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def watch_session(tv_ip):
+    return watch_load().get("sessions", {}).get(tv_ip)
+
+
+def watch_mutate(tv_ip, token, fn):
+    def apply(data):
+        s = data.get("sessions", {}).get(tv_ip)
+        if not s or s.get("token") != token or s.get("state") in TERMINAL_WATCH:
+            return None
+        return fn(s)
+    return watch_update(apply)
+
+
+def watch_publish(tv, token, url, title, mime, live=False, resume_on_stop=False):
+    now = time.time()
+
+    def apply(data):
+        s = {
+            "token": token, "stream_url": url, "tv_ip": tv["ip"], "title": title,
+            "mime": mime, "live": bool(live), "created": now, "state": "armed",
+            "base_offset": 0, "last_source_pos": 0, "last_tv_pos": 0, "last_pos_at": 0,
+            "suppress_pos_until": 0, "grace_until": now + LOAD_GRACE,
+            "attempt": 0, "fail_count": 0, "first_failure_at": 0,
+            "next_attempt_at": now, "deadline": 0, "last_kind": "",
+            "last_reissue_at": 0, "last_reissue_offset": -1,
+            "same_offset": 0, "last_probe_at": 0, "offline_since": 0,
+            "resume_on_stop": bool(resume_on_stop), "ended_reason": "",
+        }
+        data.setdefault("sessions", {})[tv["ip"]] = s
+        return s
+
+    return watch_update(apply)
+
+
+def watch_cancel(tv_ip, reason):
+    def apply(data):
+        s = data.get("sessions", {}).get(tv_ip)
+        if not s or s.get("state") in TERMINAL_WATCH:
+            return False
+        s["state"] = "cancelled"
+        s["ended_reason"] = reason
+        s["next_attempt_at"] = 0
+        return True
+
+    return watch_update(apply)
+
+
+def watch_log(event):
+    try:
+        if os.path.exists(WATCH_LOG) and os.path.getsize(WATCH_LOG) > 1_000_000:
+            open(WATCH_LOG, "wb").close()
+    except OSError:
+        pass
+    try:
+        with open(WATCH_LOG, "a") as f:
+            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------ network
+
+def port_open(ip, port, timeout=0.4):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def local_ip_for(ip):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((ip, 9))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
+def own_networks():
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True).stdout
+    nets = []
+    for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+/\d+)", out):
+        net = ipaddress.ip_interface(m.group(1)).network
+        if net.num_addresses <= 1024:
+            nets.append(net)
+    return nets
+
+
+def mac_of(ip):
+    out = subprocess.run(["ip", "neigh", "show", ip], capture_output=True, text=True).stdout
+    m = re.search(r"lladdr ([0-9a-f:]{17})", out)
+    return m.group(1) if m else ""
+
+
+def http_get(url, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read()
+
+
+def describe(ip):
+    """Read the UPnP description of a renderer on `ip`; None if it is not one."""
+    for port, path in ((9197, "/dmr"), (55000, "/dmr"), (8060, "/dial/dd.xml")):
+        if not port_open(ip, port):
+            continue
+        try:
+            base = "http://%s:%d" % (ip, port)
+            root = ET.fromstring(http_get(base + path))
+            dev = root.find("u:device", UPNP_NS)
+            if dev is None or "MediaRenderer" not in (dev.findtext("u:deviceType", "", UPNP_NS) or ""):
+                continue
+            tv = {
+                "name": dev.findtext("u:friendlyName", ip, UPNP_NS),
+                "ip": ip,
+                "model": dev.findtext("u:modelName", "", UPNP_NS),
+                "udn": dev.findtext("u:UDN", "", UPNP_NS),
+                "mac": mac_of(ip),
+                "av_url": "",
+                "rc_url": "",
+            }
+            for svc in dev.iter("{urn:schemas-upnp-org:device-1-0}service"):
+                st = svc.findtext("u:serviceType", "", UPNP_NS)
+                cu = svc.findtext("u:controlURL", "", UPNP_NS)
+                full = urllib.parse.urljoin(base + "/", cu.lstrip("/")) if cu else ""
+                if "AVTransport" in st:
+                    tv["av_url"] = full
+                elif "RenderingControl" in st:
+                    tv["rc_url"] = full
+            if tv["av_url"]:
+                return tv
+        except Exception:
+            continue
+    return None
+
+
+def scan(quiet=False):
+    """Sweep the local /24(s) for DLNA renderers, merge with what is known."""
+    data = tvs()
+    known = {t["ip"]: t for t in data["tvs"]}
+    ips = []
+    for net in own_networks():
+        ips += [str(h) for h in net.hosts()]
+    # Wake the neighbor table so MAC addresses can be read afterwards.
+    with concurrent.futures.ThreadPoolExecutor(64) as ex:
+        hits = [ip for ip, ok in zip(ips, ex.map(lambda i: port_open(i, 9197, 0.35), ips)) if ok]
+    found = 0
+    for ip in hits:
+        d = describe(ip)
+        if d:
+            old = known.get(ip, {})
+            d["ws_token"] = old.get("ws_token", "")
+            if not d["mac"]:
+                d["mac"] = old.get("mac", "")
+            known[ip] = d
+            found += 1
+    data["tvs"] = list(known.values())
+    save(TVS_FILE, data)
+    if not quiet:
+        print("%d TV(s) found" % found)
+    return data
+
+
+def pick(name=None):
+    data = tvs()
+    items = data["tvs"]
+    if not items:
+        data = scan(quiet=True)
+        items = data["tvs"]
+    if not items:
+        sys.exit("no TV known; turn it on and run `tvcast scan`")
+    if name:
+        sel = [t for t in items if name.lower() in t["name"].lower() or name == t["ip"]]
+        if not sel:
+            sys.exit("no TV matches '%s'" % name)
+        return sel[0]
+    if len(items) == 1:
+        return items[0]
+    last = [t for t in items if t["ip"] == data.get("last")]
+    return last[0] if last else items[0]
+
+
+def remember(tv):
+    data = tvs()
+    data["last"] = tv["ip"]
+    save(TVS_FILE, data)
+
+
+def update_tv(tv):
+    data = tvs()
+    for i, t in enumerate(data["tvs"]):
+        if t["ip"] == tv["ip"]:
+            data["tvs"][i] = tv
+    save(TVS_FILE, data)
+
+
+# ------------------------------------------------------------------ DLNA
+
+def soap(url, service, action, args):
+    body = ('<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+            '<u:%s xmlns:u="urn:schemas-upnp-org:service:%s:1">%s</u:%s></s:Body></s:Envelope>'
+            % (action, service, "".join("<%s>%s</%s>" % (k, v, k) for k, v in args), action))
+    req = urllib.request.Request(url, data=body.encode(), headers={
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPAction": '"urn:schemas-upnp-org:service:%s:1#%s"' % (service, action),
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=6) as r:
+            return r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")
+        m = re.search(r"<errorDescription>(.*?)</errorDescription>", detail)
+        raise RuntimeError("TV refused %s: %s" % (action, m.group(1) if m else e.code))
+
+
+def av(tv, action, *args):
+    return soap(tv["av_url"], "AVTransport", action, [("InstanceID", 0)] + list(args))
+
+
+def rc(tv, action, *args):
+    return soap(tv["rc_url"], "RenderingControl", action, [("InstanceID", 0)] + list(args))
+
+
+def tag(xml, name):
+    m = re.search(r"<%s>(.*?)</%s>" % (name, name), xml, re.S)
+    return html.unescape(m.group(1)) if m else ""
+
+
+def didl(title, url, mime, live=False):
+    cls = "object.item.imageItem.photo" if mime.startswith("image/") else (
+        "object.item.audioItem.musicTrack" if mime.startswith("audio/") else "object.item.videoItem")
+    flags = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    if live:
+        flags = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    if mime.startswith("image/"):
+        flags = "DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=00;DLNA.ORG_FLAGS=00f00000000000000000000000000000" \
+            if mime == "image/jpeg" else "DLNA.ORG_OP=00"
+    item = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+            '<item id="0" parentID="-1" restricted="false"><dc:title>%s</dc:title><upnp:class>%s</upnp:class>'
+            '<res protocolInfo="http-get:*:%s:%s">%s</res></item></DIDL-Lite>'
+            % (html.escape(title), cls, mime, flags, html.escape(url)))
+    return html.escape(item)
+
+
+def set_and_play(tv, url, title, mime, live=False):
+    try:
+        av(tv, "Stop")
+    except Exception:
+        pass
+    av(tv, "SetAVTransportURI", ("CurrentURI", html.escape(url)), ("CurrentURIMetaData", didl(title, url, mime, live)))
+    av(tv, "Play", ("Speed", 1))
+
+
+# ------------------------------------------------------------------ media server
+
+TS_PACKET = 188
+TS_READ_BYTES = TS_PACKET * 256
+TS_VALIDATE_BYTES = TS_PACKET * 96
+HLS_BUFFER_BYTES = int(os.environ.get("TVCAST_HLS_BUFFER_BYTES", str(8 * 1024 * 1024)))
+HLS_RELAY_IDLE_SECS = float(os.environ.get("TVCAST_HLS_IDLE_SECS", "45"))
+HLS_PLAYLIST_LIMIT = 1024 * 1024
+HLS_STREAM_TYPES_OK = {0x1B, 0x0F, 0x11}
+HLS_VIDEO_OK = 0x1B
+
+
+def ts_payload(packet):
+    if len(packet) != TS_PACKET or packet[0] != 0x47:
+        return None, b""
+    pid = ((packet[1] & 0x1F) << 8) | packet[2]
+    payload_start = bool(packet[1] & 0x40)
+    adaptation = (packet[3] >> 4) & 3
+    pos = 4
+    if adaptation in (2, 3):
+        if pos >= len(packet):
+            return (pid, payload_start), b""
+        pos += 1 + packet[pos]
+    if adaptation not in (1, 3) or pos >= len(packet):
+        return (pid, payload_start), b""
+    return (pid, payload_start), packet[pos:]
+
+
+def ts_sections(data):
+    partial = {}
+    whole = len(data) // TS_PACKET * TS_PACKET
+    for off in range(0, whole, TS_PACKET):
+        key, payload = ts_payload(data[off:off + TS_PACKET])
+        if not key or not payload:
+            continue
+        pid, payload_start = key
+        if payload_start:
+            pointer = payload[0]
+            if 1 + pointer >= len(payload):
+                continue
+            partial[pid] = payload[1 + pointer:]
+        elif pid not in partial:
+            continue
+        else:
+            partial[pid] += payload
+        buf = partial[pid]
+        if len(buf) < 3:
+            continue
+        total = 3 + (((buf[1] & 0x0F) << 8) | buf[2])
+        if len(buf) >= total:
+            yield pid, buf[:total]
+            partial[pid] = buf[total:]
+
+
+def ts_stream_types(data):
+    pmt_pids = set()
+    for pid, section in ts_sections(data):
+        if len(section) < 12:
+            continue
+        table = section[0]
+        section_length = ((section[1] & 0x0F) << 8) | section[2]
+        end = min(len(section), 3 + section_length) - 4
+        if table == 0:
+            pos = 8
+            while pos + 4 <= end:
+                program = (section[pos] << 8) | section[pos + 1]
+                pmt_pid = ((section[pos + 2] & 0x1F) << 8) | section[pos + 3]
+                if program:
+                    pmt_pids.add(pmt_pid)
+                pos += 4
+        elif table == 2 and (not pmt_pids or pid in pmt_pids):
+            if len(section) < 16:
+                continue
+            info_length = ((section[10] & 0x0F) << 8) | section[11]
+            pos = 12 + info_length
+            types = []
+            while pos + 5 <= end:
+                types.append(section[pos])
+                es_length = ((section[pos + 3] & 0x0F) << 8) | section[pos + 4]
+                pos += 5 + es_length
+            if types:
+                return types
+    return []
+
+
+class TsRing:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.cond = threading.Condition()
+        self.chunks = collections.deque()
+        self.segment_starts = collections.deque()
+        self.pending = b""
+        self.start_pos = 0
+        self.end_pos = 0
+        self.ready = False
+        self.state = "starting"
+        self.error = ""
+
+    def mark_segment(self):
+        with self.cond:
+            self.pending = b""
+            if not self.segment_starts or self.segment_starts[-1] != self.end_pos:
+                self.segment_starts.append(self.end_pos)
+
+    def append(self, data):
+        if not data:
+            return
+        with self.cond:
+            data = self.pending + data
+            whole = len(data) // TS_PACKET * TS_PACKET
+            self.pending = data[whole:]
+            if not whole:
+                return
+            block = data[:whole]
+            self.chunks.append((self.end_pos, block))
+            self.end_pos += len(block)
+            while self.end_pos - self.start_pos > self.capacity and self.chunks:
+                pos, old = self.chunks.popleft()
+                self.start_pos = pos + len(old)
+                while self.segment_starts and self.segment_starts[0] < self.start_pos:
+                    self.segment_starts.popleft()
+            self.cond.notify_all()
+
+    def mark_ready(self):
+        with self.cond:
+            self.ready = True
+            self.cond.notify_all()
+
+    def close(self, state, error=""):
+        with self.cond:
+            if self.state == "starting":
+                self.state = state
+                self.error = error
+            self.cond.notify_all()
+
+    def wait_decision(self, timeout):
+        deadline = time.time() + timeout
+        with self.cond:
+            while not self.ready and self.state == "starting":
+                left = deadline - time.time()
+                if left <= 0:
+                    return False
+                self.cond.wait(min(1.0, left))
+            return self.ready
+
+    def attach(self):
+        with self.cond:
+            if self.segment_starts:
+                return max(self.segment_starts[-1], self.start_pos)
+            return self.end_pos
+
+    def read(self, pos, timeout):
+        deadline = time.time() + timeout
+        with self.cond:
+            while True:
+                if pos < self.start_pos:
+                    if self.segment_starts:
+                        pos = max(self.segment_starts[-1], self.start_pos)
+                    else:
+                        pos = self.end_pos
+                if pos < self.end_pos:
+                    for chunk_pos, data in self.chunks:
+                        chunk_end = chunk_pos + len(data)
+                        if chunk_pos <= pos < chunk_end:
+                            off = pos - chunk_pos
+                            return chunk_end, data[off:]
+                    pos = self.end_pos
+                if self.state != "starting":
+                    return pos, b""
+                left = deadline - time.time()
+                if left <= 0:
+                    return pos, b""
+                self.cond.wait(min(1.0, left))
+
+
+class HlsHttp:
+    def __init__(self, headers, timeout=10):
+        self.headers = headers or {}
+        self.timeout = timeout
+        self.conns = {}
+
+    def close(self):
+        for conn in self.conns.values():
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self.conns = {}
+
+    def _key(self, url):
+        p = urllib.parse.urlparse(url)
+        port = p.port or (443 if p.scheme == "https" else 80)
+        return p.scheme, p.hostname, port
+
+    def _conn(self, url):
+        key = self._key(url)
+        conn = self.conns.get(key)
+        if conn:
+            return conn
+        scheme, host, port = key
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = cls(host, port, timeout=self.timeout)
+        self.conns[key] = conn
+        return conn
+
+    def _path(self, url):
+        p = urllib.parse.urlparse(url)
+        return urllib.parse.urlunparse(("", "", p.path or "/", p.params, p.query, ""))
+
+    def _open_redirected(self, url, redirects):
+        current = url
+        for _ in range(redirects):
+            key = self._key(current)
+            conn = self._conn(current)
+            try:
+                conn.request("GET", self._path(current), headers=dict(self.headers))
+                response = conn.getresponse()
+            except (http.client.HTTPException, OSError):
+                bad = self.conns.pop(key, None)
+                if bad:
+                    try:
+                        bad.close()
+                    except OSError:
+                        pass
+                raise
+            if response.status in (301, 302, 303, 307, 308):
+                location = response.getheader("Location")
+                response.read()
+                if not location:
+                    raise RuntimeError("redirect sin Location")
+                following = urllib.parse.urljoin(current, location)
+                if self._key(following) != key:
+                    old = self.conns.pop(key, None)
+                    if old:
+                        try:
+                            old.close()
+                        except OSError:
+                            pass
+                current = following
+                continue
+            if response.status not in (200, 206):
+                response.read(1024)
+                raise RuntimeError("HTTP %s" % response.status)
+            return current, response
+        raise RuntimeError("demasiados redirects")
+
+    def open(self, url, redirects=4):
+        for attempt in range(2):
+            try:
+                return self._open_redirected(url, redirects)
+            except (http.client.HTTPException, OSError):
+                self.close()
+                if attempt:
+                    raise
+        raise RuntimeError("no se pudo abrir stream")
+
+    def read_all(self, url, limit):
+        final_url, response = self.open(url)
+        data = bytearray()
+        while len(data) <= limit:
+            chunk = response.read(min(65536, limit + 1 - len(data)))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > limit:
+            raise RuntimeError("playlist demasiado grande")
+        return final_url, bytes(data)
+
+    def read_playlist(self, url, limit):
+        final_url, response = self.open(url)
+        data = bytearray()
+        try:
+            first = response.read(4096)
+            if not first.startswith(b"#EXTM3U"):
+                raise RuntimeError("la respuesta no es un playlist HLS")
+            data += first
+            while len(data) <= limit:
+                chunk = response.read(min(65536, limit + 1 - len(data)))
+                if not chunk:
+                    break
+                data += chunk
+            if len(data) > limit:
+                raise RuntimeError("playlist demasiado grande")
+            return final_url, bytes(data)
+        except Exception:
+            response.close()
+            raise
+
+
+class HlsPlaylist:
+    def __init__(self):
+        self.variants = []
+        self.variant_details = []
+        self.segments = []
+        self.target_duration = 6.0
+        self.endlist = False
+        self.encrypted = False
+        self.byterange = False
+        self.fmp4 = False
+        self.discontinuity = False
+
+    @property
+    def master(self):
+        return bool(self.variants)
+
+
+def parse_hls(data):
+    text = data.decode("utf-8", "replace")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    playlist = HlsPlaylist()
+    media_sequence = 0
+    for line in lines:
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            try:
+                media_sequence = int(line.split(":", 1)[1])
+            except ValueError:
+                pass
+        if line.startswith("#EXT-X-TARGETDURATION:"):
+            try:
+                playlist.target_duration = max(1.0, float(line.split(":", 1)[1]))
+            except ValueError:
+                pass
+    next_sequence = media_sequence
+    for i, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            bandwidth = 0
+            m = re.search(r"(?:^|,)BANDWIDTH=(\d+)", line.split(":", 1)[1])
+            if m:
+                bandwidth = int(m.group(1))
+            uri = ""
+            for later in lines[i + 1:]:
+                if not later.startswith("#"):
+                    uri = later
+                    break
+            if uri:
+                playlist.variants.append((bandwidth, uri))
+                detail = {"bandwidth": bandwidth, "uri": uri}
+                attrs = line.split(":", 1)[1]
+                rm = re.search(r"(?:^|,)RESOLUTION=(\d+)x(\d+)", attrs)
+                if rm:
+                    detail["width"], detail["height"] = int(rm.group(1)), int(rm.group(2))
+                cm = re.search(r'(?:^|,)CODECS="([^"]+)"', attrs)
+                if cm:
+                    detail["codecs"] = cm.group(1)
+                playlist.variant_details.append(detail)
+        elif (line.startswith("#EXT-X-KEY:") or line.startswith("#EXT-X-SESSION-KEY:")) and "METHOD=NONE" not in line:
+            playlist.encrypted = True
+        elif line.startswith("#EXT-X-BYTERANGE:"):
+            playlist.byterange = True
+        elif line.startswith("#EXT-X-MAP:"):
+            playlist.fmp4 = True
+        elif line.startswith("#EXT-X-DISCONTINUITY"):
+            playlist.discontinuity = True
+        elif line.startswith("#EXT-X-ENDLIST"):
+            playlist.endlist = True
+        elif line.startswith("#EXTINF:"):
+            duration = 0.0
+            try:
+                duration = float(line.split(":", 1)[1].split(",", 1)[0])
+            except ValueError:
+                pass
+            uri = ""
+            for later in lines[i + 1:]:
+                if not later.startswith("#"):
+                    uri = later
+                    break
+            if uri:
+                playlist.segments.append((next_sequence, uri, duration))
+                next_sequence += 1
+    return playlist
+
+
+class LiveHlsRelay:
+    def __init__(self, token, mux):
+        self.token = token
+        self.mux = mux
+        self.buffer = TsRing(HLS_BUFFER_BYTES)
+        self.stop_event = threading.Event()
+        self.validation = bytearray()
+        self.validated = False
+        self.clients = 0
+        self.idle_since = time.time()
+        self.thread = threading.Thread(target=self._run_guarded, daemon=True, name="tvcast-hls-" + token[:8])
+
+    def start(self):
+        self.thread.start()
+
+    def state(self):
+        with self.buffer.cond:
+            return self.buffer.state
+
+    def client_open(self):
+        with self.buffer.cond:
+            self.clients += 1
+            self.idle_since = 0
+
+    def client_close(self):
+        with self.buffer.cond:
+            self.clients = max(0, self.clients - 1)
+            if not self.clients:
+                self.idle_since = time.time()
+
+    def idle_expired(self):
+        with self.buffer.cond:
+            return not self.clients and self.idle_since and time.time() - self.idle_since > HLS_RELAY_IDLE_SECS
+
+    def stop(self):
+        self.stop_event.set()
+
+    def _unsupported(self, reason):
+        self.buffer.close("unsupported", reason)
+
+    def _feed_ts(self, data):
+        if self.validated:
+            self.buffer.append(data)
+            return self.buffer.state == "starting"
+        self.validation += data
+        if len(self.validation) < TS_PACKET:
+            return True
+        if self.validation[0] != 0x47:
+            self._unsupported("el segmento no es MPEG-TS")
+            return False
+        types = ts_stream_types(bytes(self.validation))
+        if types:
+            if HLS_VIDEO_OK in types and all(t in HLS_STREAM_TYPES_OK for t in types):
+                self.validated = True
+                self.buffer.mark_ready()
+                self.buffer.append(bytes(self.validation))
+                self.validation = bytearray()
+                return True
+            self._unsupported("codecs MPEG-TS no compatibles: " + ",".join(hex(t) for t in types))
+            return False
+        if len(self.validation) >= TS_VALIDATE_BYTES:
+            self._unsupported("no se pudieron identificar los codecs MPEG-TS")
+            return False
+        return True
+
+    def _playlist(self, client, url):
+        final_url, data = client.read_playlist(url, HLS_PLAYLIST_LIMIT)
+        playlist = parse_hls(data)
+        if playlist.master:
+            bandwidth, uri = max(playlist.variants, key=lambda item: item[0])
+            variant_url = urllib.parse.urljoin(final_url, uri)
+            final_url, data = client.read_playlist(variant_url, HLS_PLAYLIST_LIMIT)
+            playlist = parse_hls(data)
+        return final_url, playlist
+
+    def _check_playlist(self, playlist):
+        if playlist.encrypted:
+            return "HLS cifrado"
+        if playlist.fmp4:
+            return "HLS fMP4"
+        if playlist.byterange:
+            return "HLS por rangos"
+        if playlist.endlist:
+            return "HLS VOD"
+        if playlist.discontinuity:
+            return "HLS con discontinuidad"
+        if not playlist.segments:
+            return "playlist sin segmentos"
+        return ""
+
+    def _stream_segment(self, client, url):
+        for attempt in range(3):
+            emitted = False
+            try:
+                _, response = client.open(url)
+                while not self.stop_event.is_set():
+                    data = response.read(TS_READ_BYTES)
+                    if not data:
+                        return True
+                    emitted = True
+                    if not self._feed_ts(data):
+                        return False
+                return False
+            except (http.client.HTTPException, OSError, RuntimeError):
+                client.close()
+                if not self.validated:
+                    self.validation = bytearray()
+                    if attempt < 2:
+                        self.stop_event.wait(0.4 * (attempt + 1))
+                        continue
+                    return True
+                if emitted or attempt == 2:
+                    return True
+                self.stop_event.wait(0.4 * (attempt + 1))
+        return True
+
+    def _run_guarded(self):
+        try:
+            self._run()
+        except Exception as e:
+            self.buffer.close("failed", str(e)[:200])
+
+    def _run(self):
+        client = HlsHttp(self.mux.get("headers") or {})
+        try:
+            playlist_url, playlist = self._playlist(client, self.mux["video"])
+            reason = self._check_playlist(playlist)
+            if reason:
+                self._unsupported(reason)
+                return
+            registry_mark_live(self.token)
+            next_sequence = playlist.segments[-1][0]
+            failures = 0
+            while not self.stop_event.is_set():
+                if self.idle_expired():
+                    self.buffer.close("ended", "sin clientes")
+                    return
+                available = [s for s in playlist.segments if s[0] >= next_sequence]
+                if playlist.segments and next_sequence < playlist.segments[0][0]:
+                    available = [playlist.segments[-1]]
+                for sequence, uri, _duration in available:
+                    if self.stop_event.is_set():
+                        return
+                    segment_url = urllib.parse.urljoin(playlist_url, uri)
+                    self.buffer.mark_segment()
+                    if not self._stream_segment(client, segment_url):
+                        return
+                    next_sequence = sequence + 1
+                    if self.buffer.state != "starting":
+                        return
+                if playlist.endlist:
+                    self.buffer.close("ended")
+                    return
+                delay = max(1.0, min(5.0, playlist.target_duration / 2.0))
+                if self.stop_event.wait(delay):
+                    return
+                try:
+                    playlist_url, playlist = self._playlist(client, playlist_url)
+                    failures = 0
+                except Exception:
+                    failures += 1
+                    if failures >= 10:
+                        raise
+                    client.close()
+                    self.stop_event.wait(min(2.0, 0.4 * failures))
+        finally:
+            client.close()
+            with self.buffer.cond:
+                if self.buffer.state == "starting" and self.stop_event.is_set():
+                    self.buffer.state = "stopped"
+                    self.buffer.cond.notify_all()
+
+
+_RELAYS = {}
+_RELAYS_LOCK = threading.Lock()
+
+
+def fast_hls_candidate(mux, burn=False, offset=0):
+    if os.environ.get("TVCAST_NO_FAST_HLS"):
+        return False
+    if burn or mux.get("audio") or offset >= 2:
+        return False
+    video = (mux.get("video") or "").lower()
+    if ".m3u8" in video:
+        return True
+    path = urllib.parse.urlparse(video).path
+    return not re.search(r"\.(mp4|webm|mkv|mov|m4v|mp3|m4a|flac|ogg|opus|mpd|ts|m2ts|m4s|aac)$", path)
+
+
+def relay_for(token, mux):
+    with _RELAYS_LOCK:
+        relay = _RELAYS.get(token)
+        if relay and relay.state() in ("ended", "failed", "stopped"):
+            relay.stop()
+            relay = None
+        if not relay:
+            relay = LiveHlsRelay(token, mux)
+            _RELAYS[token] = relay
+            relay.start()
+        return relay
+
+
+def prewarm_mux(stream_url):
+    try:
+        parts = urllib.parse.urlparse(stream_url)
+        m = re.match(r"^/m/([0-9a-f]+)/", parts.path)
+        if not m:
+            return
+        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=0.5)
+        conn.request("GET", "/prewarm/" + m.group(1))
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+    except (http.client.HTTPException, OSError):
+        pass
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _entry(self):
+        m = re.match(r"^/m/([0-9a-f]+)/", self.path)
+        if not m:
+            return None
+        reg = load(REG_FILE, {})
+        e = reg.get(m.group(1))
+        if e and e.get("mux"):
+            return e
+        return e if e and os.path.isfile(e["path"]) else None
+
+    def _serve_subs(self, head_only):
+        m = re.match(r"^/s/([0-9a-f]+)/", self.path)
+        if not m:
+            return False
+        reg = load(REG_FILE, {})
+        e = reg.get(m.group(1)) or {}
+        path = e.get("subs_path")
+        if not path or not os.path.isfile(path):
+            self.send_error(404)
+            return True
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        try:
+            offset = max(0, int(query.get("t", ["0"])[0]))
+        except (TypeError, ValueError):
+            offset = 0
+        if offset >= 2:
+            path = shift_subs(path, offset)
+            if not path:
+                self.send_error(404)
+                return True
+        with open(path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-subrip; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(data)
+        try:
+            with open(os.path.join(STATE, "subs.log"), "a") as f:
+                f.write(json.dumps({"t": int(time.time()), "ip": self.client_address[0],
+                                    "ua": self.headers.get("User-Agent", ""),
+                                    "range": self.headers.get("Range", ""),
+                                    "bytes": len(data)}) + "\n")
+        except OSError:
+            pass
+        return True
+
+    def _mux_headers(self, e):
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mpeg")
+        self.send_header("Accept-Ranges", "none")
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org", "DLNA.ORG_OP=00;DLNA.ORG_CI=0")
+        if e.get("subs_url"):
+            offset = getattr(self, "offset", 0)
+            subs_url = e["subs_url"] + (("?t=%d" % offset) if offset >= 2 else "")
+            self.send_header("CaptionInfo.sec", subs_url)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    def _serve_fast_hls(self, e, mux, offset, burn):
+        m = re.match(r"^/m/([0-9a-f]+)/", self.path)
+        if not m or not fast_hls_candidate(mux, burn=burn, offset=offset):
+            return False
+        relay = relay_for(m.group(1), mux)
+        relay.client_open()
+        try:
+            if not relay.buffer.wait_decision(STALL_SECS):
+                return False
+            pos = relay.buffer.attach()
+            self._mux_headers(e)
+            self.connection.settimeout(30)
+            try:
+                while True:
+                    pos, chunk = relay.buffer.read(pos, STALL_SECS)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                pass
+            return True
+        finally:
+            relay.client_close()
+
+    def _stream_mux(self, e, head_only):
+        """Relay a live/HLS source as MPEG-TS, optionally resuming at ?t=<seconds>."""
+        mux = e["mux"]
+        hdr = "".join("%s: %s\r\n" % kv for kv in mux.get("headers", {}).items())
+        src = mux["video"]
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        try:
+            offset = max(0, min(int(query.get("t", ["0"])[0]), 86400))
+        except (TypeError, ValueError):
+            offset = 0
+        self.offset = offset
+        burn = bool(e.get("subs_burn") and e.get("subs_path") and os.path.isfile(e["subs_path"]))
+        subs_path = e.get("subs_path")
+        if burn and offset >= 2:
+            shifted = shift_subs(subs_path, offset)
+            if shifted:
+                subs_path = shifted
+            else:
+                burn = False
+        vaapi = burn and have_vaapi()
+
+        def input_opts(url):
+            opts = []
+            hls_cache = mux.setdefault("hls_urls", {})
+            hls = hls_cache.get(url)
+            if hls is None:
+                path = urllib.parse.urlparse(url).path.lower()
+                if ".m3u8" in url.lower():
+                    hls = True
+                elif re.search(r"\.(mp4|webm|mkv|mov|m4v|mp3|m4a|flac|ogg|opus|mpd|ts|m2ts|m4s|aac)$", path):
+                    hls = False
+                else:
+                    client = HlsHttp(mux.get("headers") or {}, timeout=5)
+                    try:
+                        client.read_playlist(url, 16384)
+                        hls = True
+                    except Exception:
+                        hls = False
+                    finally:
+                        client.close()
+                hls_cache[url] = hls
+            if hls:
+                opts += ["-f", "hls", "-live_start_index", "-1", "-allowed_extensions", "ALL",
+                         "-allowed_segment_extensions", "ALL", "-extension_picky", "0",
+                         "-seg_max_retry", "10", "-max_reload", "20", "-m3u8_hold_counters", "100",
+                         "-reconnect", "1", "-reconnect_streamed", "1",
+                         "-reconnect_on_network_error", "1", "-reconnect_delay_max", "15",
+                         "-reconnect_on_http_error", "429,500,502,503",
+                         "-rw_timeout", "20000000"]
+            if offset >= 2:
+                opts += ["-ss", str(offset)]
+            return opts
+
+        def command(encode):
+            cmd = ["ffmpeg", "-loglevel", "error", "-headers", hdr]
+            if vaapi and not encode:
+                cmd += ["-vaapi_device", VAAPI_DEVICE]
+            cmd += input_opts(src)
+            if burn or encode:
+                cmd += ["-analyzeduration", "1000000", "-probesize", "500000"]
+            # A low probesize + nobuffer makes this TV abort the MPEG-TS; defaults work.
+            cmd += ["-i", src]
+            if mux.get("audio"):
+                cmd += ["-headers", hdr] + input_opts(mux["audio"])
+                cmd += ["-i", mux["audio"], "-map", "0:v:0", "-map", "1:a:0"]
+            else:
+                cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+            if burn and vaapi and not encode:
+                cmd += ["-vf", "subtitles=%s,format=nv12,hwupload" % subs_path,
+                        "-c:v", "h264_vaapi", "-qp", "23"]
+            elif burn:
+                cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                        "-vf", "scale=960:-2,subtitles=%s" % subs_path]
+            elif encode:
+                cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]
+            else:
+                cmd += ["-c:v", "copy"]
+            cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-sn", "-muxdelay", "0", "-f", "mpegts", "pipe:1"]
+            return cmd
+
+        def start(encode):
+            try:
+                if os.path.getsize(FFMPEG_LOG) > 2_000_000:
+                    open(FFMPEG_LOG, "wb").close()
+            except OSError:
+                pass
+            log = open(FFMPEG_LOG, "ab", buffering=0)
+            cmd = command(encode)
+            log.write(("=== %s\n%s\n" % (time.strftime("%H:%M:%S"), " ".join(cmd))).encode())
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log)
+            p._log = log
+            return p
+
+        def stop(p):
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            log = getattr(p, "_log", None)
+            if log:
+                log.write(("=== exit %s\n" % p.returncode).encode())
+                log.close()
+
+        def read_chunk(p, timeout):
+            fd = p.stdout.fileno()
+            deadline = time.time() + timeout
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return b""
+                if p.poll() is not None:
+                    try:
+                        return os.read(fd, 1 << 16)
+                    except OSError:
+                        return b""
+                try:
+                    ready, _, _ = select.select([fd], [], [], min(1.0, remaining))
+                except (OSError, ValueError):
+                    return b""
+                if ready:
+                    try:
+                        return os.read(fd, 1 << 16)
+                    except OSError:
+                        return b""
+
+        if head_only:
+            if fast_hls_candidate(mux, burn=burn, offset=offset):
+                m = re.match(r"^/m/([0-9a-f]+)/", self.path)
+                if m:
+                    relay_for(m.group(1), mux)
+            self._mux_headers(e)
+            return
+        if self._serve_fast_hls(e, mux, offset, burn):
+            return
+        # The TV drops the stream when the response opens with an empty body while
+        # ffmpeg probes, so wait for the first chunk before answering.
+        proc = start(False)
+        first = read_chunk(proc, STALL_SECS)
+        if not first:
+            stop(proc)
+            proc = start(True)
+            first = read_chunk(proc, STALL_SECS)
+        if not first:
+            stop(proc)
+            self.send_error(502)
+            return
+        self._mux_headers(e)
+        self.connection.settimeout(30)
+        try:
+            self.wfile.write(first)
+            fd = proc.stdout.fileno()
+            last_data = time.time()
+            while True:
+                try:
+                    ready, _, _ = select.select([fd], [], [], 1.0)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    if time.time() - last_data > STALL_SECS:
+                        break
+                    continue
+                try:
+                    chunk = os.read(fd, 1 << 16)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                last_data = time.time()
+        except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+            pass
+        finally:
+            stop(proc)
+
+    def _send(self, head_only):
+        e = self._entry()
+        if not e:
+            self.send_error(404)
+            return
+        if e.get("mux"):
+            return self._stream_mux(e, head_only)
+        size = os.path.getsize(e["path"])
+        start, end = 0, size - 1
+        rng = self.headers.get("Range")
+        status = 200
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng)
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else size - 1
+                elif m.group(2):
+                    start = max(0, size - int(m.group(2)))
+                end = min(end, size - 1)
+                status = 206
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self.send_header("Content-Type", e["mime"])
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org", "DLNA.ORG_OP=01;DLNA.ORG_CI=0")
+        if status == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        if e.get("subs_url"):
+            self.send_header("CaptionInfo.sec", e["subs_url"])
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            with open(e["path"], "rb") as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(1 << 18, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        m = re.match(r"^/prewarm/([0-9a-f]+)$", urllib.parse.urlparse(self.path).path)
+        if m:
+            e = load(REG_FILE, {}).get(m.group(1))
+            if e and e.get("mux") and fast_hls_candidate(e["mux"], burn=bool(e.get("subs_burn"))):
+                relay_for(m.group(1), e["mux"])
+                self.send_response(204)
+            else:
+                self.send_response(404)
+            self.end_headers()
+            return
+        if self._serve_subs(False):
+            return
+        self._send(False)
+
+    def do_HEAD(self):
+        if self._serve_subs(True):
+            return
+        self._send(True)
+
+
+def serve():
+    if os.environ.get("TVCAST_WATCH", "1") != "0":
+        threading.Thread(target=watchdog_loop, daemon=True, name="tvcast-watch").start()
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", SERVER_PORT), Handler)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
+def ensure_server():
+    if port_open("127.0.0.1", SERVER_PORT):
+        return
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(30):
+        if port_open("127.0.0.1", SERVER_PORT):
+            return
+        time.sleep(0.1)
+    sys.exit("could not start the local media server on port %d" % SERVER_PORT)
+
+
+def resolve_subtitles(imdb):
+    """Pick a Spanish subtitle download URL from OpenSubtitles for an IMDb id."""
+    imdb = str(imdb or "").strip()
+    if not re.fullmatch(r"\d{1,10}", imdb):
+        print("aviso: IMDb invalido: %s" % imdb)
+        return None
+    req = urllib.request.Request("https://rest.opensubtitles.org/search/imdbid-%s" % imdb, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            results = json.load(r)
+    except Exception as e:
+        print("aviso: no se pudieron consultar los subtitulos: %s" % e)
+        return None
+    if not isinstance(results, list) or not results:
+        print("aviso: no hay subtitulos para IMDb %s" % imdb)
+        return None
+
+    def score(s):
+        rel = (s.get("MovieReleaseName") or "").upper()
+        source = 1 if ("AMZN" in rel or "WEB-DL" in rel or "WEBRIP" in rel) else 0
+        return (source, int(s.get("SubDownloadsCnt") or 0))
+
+    for lang in ("spl", "spa"):
+        items = [s for s in results
+                 if (s.get("SubFormat") or "").lower() == "srt"
+                 and (s.get("SubLanguageID") or "").lower() == lang
+                 and s.get("SubDownloadLink")]
+        if items:
+            return max(items, key=score)["SubDownloadLink"]
+    print("aviso: no hay subtitulos en español para IMDb %s" % imdb)
+    return None
+
+
+def _opensubtitles_get(path):
+    req = urllib.request.Request("https://rest.opensubtitles.org/search/" + path, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.load(r)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _name_clean(value):
+    return re.sub(r"^[\s\"']+", "", str(value or "")).strip().lower()
+
+
+def _lang_rank(lang):
+    return 2 if lang == "spl" else 1 if lang == "spa" else 0
+
+
+def _source_rank(release):
+    return 1 if re.search(r"WEB[-. ]?DL|WEBRIP|AMZN|\bNF\b", str(release or "").upper()) else 0
+
+
+def resolve_subtitles_by_title(title):
+    """Pick a Spanish subtitle by movie or series title when the player did not expose an IMDb id."""
+    raw = str(title or "").strip()
+    if not raw:
+        return None
+    t = re.sub(r"^\s*(?:ver|watch|mirar)\s+", "", raw, flags=re.I)
+    t = re.split(r"\s+(?:online|gratis|en\s+cuevana|en\s+hd)\b|\s*\|\s*|\s+-\s+(?=cuevana\b)",
+                 t, maxsplit=1, flags=re.I)[0]
+    t = t.strip(" -|:.")
+    if not t:
+        return None
+
+    se = (re.search(r"(?:temporada|season)\s*(\d{1,2})\s*(?:-|–|:|,)?\s*(?:episodio|cap[ií]tulo|episode|ep\.?|e)\s*(\d{1,3})", t, re.I)
+          or re.search(r"\bT(\d{1,2})\s*E(\d{1,3})\b", t, re.I)
+          or re.search(r"\bS(\d{1,2})\s*E(\d{1,3})\b", t, re.I)
+          or re.search(r"\b(\d{1,2})x(\d{1,3})\b", t))
+    if se:
+        season, episode = int(se.group(1)), int(se.group(2))
+        show = t[:se.start()].strip(" -|:.")
+        if not show:
+            print("aviso: no pude identificar la serie en el titulo")
+            return None
+        show_key = show.lower()
+        results = _opensubtitles_get("query-%s/season-%d/episode-%d" % (urllib.parse.quote(show_key), season, episode))
+        if not results:
+            results = _opensubtitles_get("query-%s/episode-%d" % (urllib.parse.quote(show_key), episode))
+        candidates = []
+        for s in results:
+            if not _name_clean(s.get("MovieName")).startswith(show_key):
+                continue
+            if (s.get("SubFormat") or "").lower() != "srt":
+                continue
+            lang = (s.get("SubLanguageID") or "").lower()
+            if lang not in ("spl", "spa") or not s.get("SubDownloadLink"):
+                continue
+            ss, ee = str(s.get("SeriesSeason") or ""), str(s.get("SeriesEpisode") or "")
+            if ss and ss != str(season):
+                continue
+            if ee and ee != str(episode):
+                continue
+            try:
+                year = int(s.get("MovieYear") or 0)
+            except ValueError:
+                year = 0
+            candidates.append((year, _source_rank(s.get("MovieReleaseName")), _lang_rank(lang),
+                               int(s.get("SubDownloadsCnt") or 0), s))
+        if not candidates:
+            print("aviso: no encontre subtitulos para %s S%02dE%02d" % (show, season, episode))
+            return None
+        candidates.sort(key=lambda c: c[:4], reverse=True)
+        best = candidates[0][4]
+        print("subtitulos: %s (%s S%02dE%02d)" % (best.get("MovieReleaseName") or best.get("SubFileName"),
+                                                  show, season, episode))
+        return best["SubDownloadLink"]
+
+    queries = []
+    for q in (t, t.split(":", 1)[0].strip()):
+        q = q.lower()
+        if q and q not in queries:
+            queries.append(q)
+    candidates = []
+    for q in queries:
+        results = _opensubtitles_get("query-%s" % urllib.parse.quote(q))
+        main = q.split(":", 1)[0].strip()
+        for s in results:
+            if not _name_clean(s.get("MovieName")).startswith(main):
+                continue
+            if (s.get("SubFormat") or "").lower() != "srt":
+                continue
+            lang = (s.get("SubLanguageID") or "").lower()
+            if lang not in ("spl", "spa") or not s.get("SubDownloadLink"):
+                continue
+            try:
+                year = int(s.get("MovieYear") or 0)
+            except ValueError:
+                year = 0
+            candidates.append((year, _source_rank(s.get("MovieReleaseName")), _lang_rank(lang),
+                               int(s.get("SubDownloadsCnt") or 0), s))
+    if not candidates:
+        print("aviso: no encontre subtitulos por titulo: %s" % t)
+        return None
+    candidates.sort(key=lambda c: c[:4], reverse=True)
+    best = candidates[0][4]
+    print("subtitulos: %s (%s %s)" % (best.get("MovieReleaseName") or best.get("SubFileName"),
+                                      best.get("SubLanguageID"), best.get("MovieYear")))
+    return best["SubDownloadLink"]
+
+
+def prepare_subs(src, headers=None):
+    """Fetch or copy a subtitle file, normalize it to UTF-8 SRT, and return its path."""
+    if not src:
+        return None
+    src = str(src)
+    ua = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"}
+    if headers:
+        for k, v in headers.items():
+            if k.lower() in ("user-agent", "referer"):
+                ua[k] = v
+    try:
+        if re.match(r"^https?://", src):
+            req = urllib.request.Request(src, headers=ua)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+        else:
+            path = os.path.expanduser(src)
+            if not os.path.isfile(path):
+                sys.exit("subtitulo no encontrado: %s" % path)
+            with open(path, "rb") as f:
+                data = f.read()
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit("no se pudo descargar el subtitulo: %s" % e)
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n\s*\n", text.strip())
+    ads = ("opensubtitles.org", "tryray.app", "getray.app")
+    keep = [b for b in blocks if not any(a in b.lower() for a in ads)]
+    text = "\n\n".join(keep) + "\n"
+    out = os.path.join(SUBS_DIR, hashlib.sha1((src + str(time.time())).encode()).hexdigest()[:16] + ".srt")
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return out
+
+
+SRT_TS = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})(.*)$")
+
+
+def _srt_seconds(h, m, s, ms):
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+
+def _srt_stamp(seconds):
+    seconds = max(0.0, seconds)
+    h = int(seconds // 3600)
+    m = int(seconds % 3600 // 60)
+    s = int(seconds % 60)
+    ms = int(round((seconds - int(seconds)) * 1000))
+    if ms >= 1000:
+        s += 1
+        ms -= 1000
+    if s >= 60:
+        m += 1
+        s -= 60
+    if m >= 60:
+        h += 1
+        m -= 60
+    return "%02d:%02d:%02d,%03d" % (h, m, s, ms)
+
+
+def shift_subs(src, offset):
+    """Return a cached SRT shifted to start at `offset` seconds."""
+    if not src or offset < 2 or not os.path.isfile(src):
+        return src
+    base = os.path.splitext(os.path.basename(src))[0]
+    out = os.path.join(SUBS_DIR, "%s-r%06d.srt" % (base, int(offset)))
+    try:
+        if os.path.isfile(out) and os.path.getmtime(out) >= os.path.getmtime(src):
+            return out
+    except OSError:
+        pass
+    try:
+        with open(src, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n\s*\n", text.strip())
+    shifted = []
+    n = 0
+    for block in blocks:
+        lines = block.splitlines()
+        idx = next((i for i, line in enumerate(lines) if SRT_TS.match(line.strip())), None)
+        if idx is None:
+            continue
+        m = SRT_TS.match(lines[idx].strip())
+        if not m:
+            continue
+        start = _srt_seconds(*m.groups()[:4])
+        end = _srt_seconds(*m.groups()[4:8])
+        if end - offset <= 0:
+            continue
+        body = "\n".join(lines[idx + 1:]).strip("\n")
+        if not body:
+            continue
+        n += 1
+        shifted.append("%d\n%s --> %s%s\n%s" % (
+            n, _srt_stamp(max(0.0, start - offset)), _srt_stamp(end - offset), m.group(9) or "", body))
+    if not shifted:
+        return None
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n\n".join(shifted) + "\n")
+    return out
+
+
+def host_file(path, tv, subs=None):
+    ensure_server()
+    path = os.path.abspath(path)
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    if path.lower().endswith(".mkv"):
+        mime = "video/x-matroska"
+    elif path.lower().endswith((".ts", ".m2ts")):
+        mime = "video/mp2t"
+    token = hashlib.sha1(path.encode()).hexdigest()[:16] + secrets.token_hex(4)
+    local = local_ip_for(tv["ip"])
+    entry = {"path": path, "mime": mime}
+    if subs:
+        entry["subs_path"] = os.path.abspath(subs)
+        entry["subs_url"] = "http://%s:%d/s/%s/subs.srt" % (local, SERVER_PORT, token)
+
+    def add(reg):
+        reg = {k: v for k, v in reg.items() if v.get("mux") or os.path.isfile(v.get("path", ""))}
+        reg[token] = entry
+        return reg
+    registry_write(add)
+    name = urllib.parse.quote(os.path.basename(path))
+    return "http://%s:%d/m/%s/%s" % (local, SERVER_PORT, token, name), mime
+
+
+def host_mux(tv, mux, title, subs=None, burn=False):
+    ensure_server()
+    token = secrets.token_hex(10)
+    local = local_ip_for(tv["ip"])
+    stream_url = "http://%s:%d/m/%s/stream.ts" % (local, SERVER_PORT, token)
+    entry = {"mux": mux, "mime": "video/mpeg", "title": title, "created": time.time(),
+             "tv_ip": tv["ip"], "stream_url": stream_url, "live": False}
+    if subs:
+        entry["subs_path"] = os.path.abspath(subs)
+        if burn:
+            entry["subs_burn"] = True
+        else:
+            entry["subs_url"] = "http://%s:%d/s/%s/subs.srt" % (local, SERVER_PORT, token)
+    def add(reg):
+        reg = {k: v for k, v in reg.items() if v.get("mux") or os.path.isfile(v.get("path", ""))}
+        reg[token] = entry
+        return reg
+    registry_write(add)
+    if fast_hls_candidate(mux, burn=burn):
+        prewarm_mux(stream_url)
+    return stream_url
+
+
+def resolve_url(url):
+    """Page URL -> {"kind": "direct", url, mime, title} or {"kind": "mux", video, audio, headers, title}."""
+    path = urllib.parse.urlparse(url).path.lower()
+    guessed = mimetypes.guess_type(path)[0] or ""
+    if guessed.startswith(("video/", "audio/", "image/")):
+        return {"kind": "direct", "url": url, "mime": guessed, "title": os.path.basename(path) or url}
+    # Prefer H.264 MP4 so the TV can play it without re-encoding, but accept any
+    # audio container: YouTube live streams expose the audio track as MP4/HLS.
+    fmt = ("b[ext=mp4][vcodec^=avc1]/"
+           "bv*[vcodec^=avc1][height<=1080]+ba/"
+           "b[ext=mp4]/"
+           "bv*+ba/b")
+    r = subprocess.run(["yt-dlp", "--no-playlist", "-j", "-f", fmt, url], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not r.stdout.strip():
+        # A site may expose only formats the preferred selector does not match;
+        # let yt-dlp pick its default best video+audio before giving up.
+        r = subprocess.run(["yt-dlp", "--no-playlist", "-j", url], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not r.stdout.strip():
+        err = (r.stderr.strip().splitlines() or ["?"])[-1]
+        sys.exit("could not get a playable video from that link: %s" % err)
+    info = json.loads(r.stdout.splitlines()[0])
+    title = info.get("title") or url
+    parts = info.get("requested_formats") or []
+
+    def is_video(f):
+        return f.get("vcodec") not in (None, "none") or f.get("video_ext") not in (None, "none")
+
+    def is_audio(f):
+        return f.get("acodec") not in (None, "none") or f.get("audio_ext") not in (None, "none")
+
+    video = next((f for f in parts if is_video(f)), None)
+    audio = next((f for f in parts if is_audio(f)), None)
+    if video and audio:
+        return {"kind": "mux", "video": video["url"], "audio": audio["url"],
+                "headers": video.get("http_headers") or info.get("http_headers") or {}, "title": title}
+    direct = (video or (parts[0] if parts else info))["url"]
+    # Live/HLS: the TV cannot play playlists with custom headers, so relay them.
+    if ".m3u8" in direct or str(info.get("protocol", "")).startswith("m3u8"):
+        return {"kind": "mux", "video": direct, "audio": None,
+                "headers": info.get("http_headers") or {}, "title": title}
+    return {"kind": "direct", "url": direct, "mime": mimetypes.guess_type(urllib.parse.urlparse(direct).path)[0] or "video/mp4",
+            "title": title}
+
+
+IMAGE_SEGMENT = re.compile(r"\.(?:image|jpe?g|png|gif|webp|svg|avif)(?:\?|$)", re.I)
+IMAGE_CODECS = {"png", "mjpeg", "jpeg", "gif", "webp", "bmp", "tiff", "avif", "heif"}
+
+
+def _real_streams(streams):
+    """Drop still images: ffprobe reads PNG/JPEG segments as a video stream."""
+    return [s for s in streams or []
+            if s.get("codec_type") in ("video", "audio")
+            and str(s.get("codec_name") or "").lower() not in IMAGE_CODECS]
+
+
+def _disguised_media(data):
+    """True when image bytes actually wrap video: MPEG-TS sync packets or an fMP4 box."""
+    if b"ftyp" in data[:512]:
+        return True
+    for i in range(max(0, len(data) - 376)):
+        if data[i] == 0x47 and data[i + 188] == 0x47 and data[i + 376] == 0x47:
+            return True
+    return False
+
+
+def _dedupe_streams(streams):
+    out, seen = [], set()
+    for s in streams or []:
+        key = (s.get("codec_type"), s.get("codec_name"), s.get("width"), s.get("height"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({k: s[k] for k in ("codec_type", "codec_name", "width", "height") if s.get(k) is not None})
+    return out
+
+
+def _ffprobe_streams(url, headers, timeout, allow_all=False):
+    hdr = "".join("%s: %s\r\n" % kv for kv in headers.items())
+    cmd = ["ffprobe", "-v", "error"]
+    if allow_all:
+        cmd += ["-allowed_extensions", "ALL", "-allowed_segment_extensions", "ALL", "-extension_picky", "0"]
+    if hdr:
+        cmd += ["-headers", hdr]
+    cmd += ["-show_entries", "stream=codec_type,codec_name,width,height", "-of", "json", url]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except FileNotFoundError:
+        return None, "ffprobe no esta instalado"
+    if r.returncode != 0:
+        return None, next((l for l in reversed(r.stderr.splitlines()) if l.strip()), "ffprobe fallo")
+    try:
+        return (json.loads(r.stdout or "{}").get("streams") or []), None
+    except ValueError:
+        return None, "respuesta invalida de ffprobe"
+
+
+
+PROBE_CACHE_FILE = os.path.join(STATE, "probe.json")
+PROBE_CACHE_TTL = 600
+TS_PROBE_CODECS = {
+    0x01: ("video", "mpeg1video"), 0x02: ("video", "mpeg2video"),
+    0x10: ("video", "mpeg4"), 0x1B: ("video", "h264"), 0x24: ("video", "hevc"),
+    0x03: ("audio", "mp3"), 0x04: ("audio", "mp3"),
+    0x0F: ("audio", "aac"), 0x11: ("audio", "aac"),
+    0x81: ("audio", "ac3"), 0x87: ("audio", "eac3"),
+}
+
+
+def probe_cache_key(url, headers):
+    norm = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    raw = json.dumps([url, norm], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def probe_cache_time(ent):
+    try:
+        return float((ent or {}).get("at", 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def probe_cache_get(key):
+    data = load(PROBE_CACHE_FILE, {})
+    ent = data.get(key)
+    if not ent or time.time() - probe_cache_time(ent) > PROBE_CACHE_TTL:
+        return None
+    result = ent.get("result")
+    return dict(result) if isinstance(result, dict) else None
+
+
+def probe_cache_set(key, result):
+    lock = open(PROBE_CACHE_FILE + ".lock", "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load(PROBE_CACHE_FILE, {})
+        now = time.time()
+        data = {k: v for k, v in data.items()
+                if now - probe_cache_time(v) <= PROBE_CACHE_TTL}
+        data[key] = {"at": now, "result": result}
+        while len(data) > 200:
+            oldest = min(data, key=lambda k: probe_cache_time(data[k]))
+            del data[oldest]
+        save(PROBE_CACHE_FILE, data)
+    except OSError:
+        pass
+    finally:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        finally:
+            lock.close()
+
+
+def probe_hls_fast(url, headers):
+    """Identify codecs straight from the HLS playlist and MPEG-TS PMT.
+
+    This deliberately returns None for encrypted, fragmented, byte-range, or
+    otherwise unusual playlists; ffprobe remains the correctness fallback.
+    """
+    path = urllib.parse.urlparse(url).path.lower()
+    if re.search(r"\.(mp4|webm|mkv|mov|m4v|mp3|m4a|flac|ogg|opus|mpd|ts|m2ts|m4s|aac)$", path):
+        return None
+    client = HlsHttp(headers, timeout=6)
+    try:
+        final, data = client.read_playlist(url, HLS_PLAYLIST_LIMIT)
+        playlist = parse_hls(data)
+        quality = {}
+        for _ in range(2):
+            if not playlist.master:
+                break
+            detail = max(playlist.variant_details or [{"bandwidth": b, "uri": u} for b, u in playlist.variants],
+                         key=lambda x: x.get("bandwidth", 0))
+            quality = {k: detail[k] for k in ("width", "height", "bandwidth") if k in detail}
+            final, data = client.read_playlist(urllib.parse.urljoin(final, detail["uri"]), HLS_PLAYLIST_LIMIT)
+            playlist = parse_hls(data)
+        if playlist.master or playlist.encrypted or playlist.fmp4 or playlist.byterange or not playlist.segments:
+            return None
+        seq, uri, duration = playlist.segments[0] if playlist.endlist else playlist.segments[-1]
+        final, response = client.open(urllib.parse.urljoin(final, uri))
+        sample = bytearray()
+        deadline = time.monotonic() + 6
+        while len(sample) < TS_VALIDATE_BYTES and time.monotonic() < deadline:
+            chunk = response.read(min(65536, TS_VALIDATE_BYTES - len(sample)))
+            if not chunk:
+                break
+            sample += chunk
+        try:
+            response.close()
+        except Exception:
+            pass
+        if len(sample) < TS_PACKET or sample[0] != 0x47:
+            return None
+        streams = []
+        seen = set()
+        for typ in ts_stream_types(bytes(sample)):
+            codec = TS_PROBE_CODECS.get(typ)
+            if codec and codec not in seen:
+                seen.add(codec)
+                streams.append({"codec_type": codec[0], "codec_name": codec[1]})
+        if streams:
+            for st in streams:
+                if st.get("codec_type") == "video":
+                    st.update({k: quality[k] for k in ("width", "height") if k in quality})
+            return {"ok": True, "streams": streams, "probe": "fast-hls"}
+    except Exception:
+        return None
+    finally:
+        client.close()
+    return None
+
+
+def playlist_has_media(url, headers, timeout=10, depth=0):
+    """Follow an HLS master to a segment and check whether it is real media."""
+    if depth > 2:
+        return None
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = r.read(512 * 1024).decode("utf-8", "replace")
+    except Exception:
+        return None
+    lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+    if not lines:
+        return False
+    if "#EXT-X-STREAM-INF" in text:
+        unknown = False
+        for line in lines:
+            res = playlist_has_media(urllib.parse.urljoin(url, line), headers, timeout, depth + 1)
+            if res is True:
+                return True
+            if res is None:
+                unknown = True
+        return None if unknown else False
+    seg = urllib.parse.urljoin(url, lines[0])
+    if not IMAGE_SEGMENT.search(urllib.parse.urlparse(seg).path):
+        return True
+    try:
+        req = urllib.request.Request(seg, headers={**headers, "Range": "bytes=0-2047"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(2048)
+            ctype = (r.headers.get("Content-Type") or "").lower()
+    except Exception:
+        return None
+    if ctype.startswith(("video/", "audio/", "application/octet-stream")):
+        return True
+    if ctype.startswith("image/"):
+        return _disguised_media(data)
+    if data[:1] == b"\x47" or data[4:8] == b"ftyp" or data[:4] == b"\x00\x00\x00\x01":
+        return True
+    return False
+
+
+def _probe_stream_uncached(url, headers, timeout=15):
+    """Return whether a stream yields real video, not an ad-only playlist of images."""
+    started = time.monotonic()
+    streams, err = _ffprobe_streams(url, headers, timeout)
+    real = _real_streams(streams)
+    if real:
+        return {"ok": True, "streams": _dedupe_streams(real)}
+    if err == "timeout":
+        return {"ok": False, "reason": "timeout", "error": "ffprobe agoto el tiempo"}
+    # Some CDNs disguise video segments as images (.image/.png); let ffprobe read inside them.
+    left = max(3, timeout - (time.monotonic() - started))
+    disguised, _ = _ffprobe_streams(url, headers, left, allow_all=True)
+    real = _real_streams(disguised)
+    if real:
+        return {"ok": True, "streams": _dedupe_streams(real)}
+    left = max(3, timeout - (time.monotonic() - started))
+    media = playlist_has_media(url, headers, timeout=min(10, left))
+    if media is False:
+        return {"ok": False, "reason": "no-media", "error": "el playlist solo contiene imagenes de publicidad"}
+    if media is None:
+        if err and re.search(r"(?:Server returned|HTTP error)[^\n]*(?:401|403|404|410)", err, re.I):
+            return {"ok": False, "reason": "gone", "error": err}
+        return {"ok": False, "reason": "error", "error": err or "no se pudo verificar el stream"}
+    return {"ok": True, "streams": _dedupe_streams(real)}
+
+
+def probe_stream(url, headers, timeout=15):
+    key = probe_cache_key(url, headers)
+    cached = probe_cache_get(key)
+    if cached is not None:
+        cached["probe"] = "cache"
+        return cached
+    fast = probe_hls_fast(url, headers)
+    if fast is not None:
+        probe_cache_set(key, fast)
+        return fast
+    result = _probe_stream_uncached(url, headers, timeout)
+    if result.get("ok") or result.get("reason") in ("no-media", "gone"):
+        probe_cache_set(key, result)
+    return result
+
+
+def cmd_play(a):
+    tv = pick(a.tv)
+    target = a.target
+    subs_src = getattr(a, "subs", None)
+    if not subs_src and getattr(a, "subs_imdb", None):
+        subs_src = resolve_subtitles(a.subs_imdb)
+    if not subs_src:
+        title = getattr(a, "title", None) or ""
+        if "cuevana" in title.lower():
+            subs_src = resolve_subtitles_by_title(title)
+    subs = prepare_subs(subs_src)
+    burn = bool(subs) and not getattr(a, "subs_external", False)
+    is_mux = False
+    if os.path.exists(os.path.expanduser(target)):
+        if subs and burn:
+            print("aviso: para archivos locales el subtitulo va como pista externa", file=sys.stderr)
+        url, mime = host_file(os.path.expanduser(target), tv, subs=subs)
+        title = getattr(a, "title", None) or os.path.basename(target)
+    elif re.match(r"^https?://", target) and getattr(a, "stream", False):
+        # A media stream captured by the browser: relay it with the headers the CDN expects.
+        headers = {}
+        for h in getattr(a, "header", None) or []:
+            k, _, v = h.partition(":")
+            if k.strip() and v.strip():
+                headers[k.strip()] = v.strip()
+        title = getattr(a, "title", None) or os.path.basename(urllib.parse.urlparse(target).path) or target
+        url, mime = host_mux(tv, {"video": target, "audio": None, "headers": headers}, title,
+                             subs=subs, burn=burn), "video/mpeg"
+        is_mux = True
+    elif re.match(r"^https?://", target):
+        r = resolve_url(target)
+        title = getattr(a, "title", None) or r["title"]
+        if r["kind"] == "mux":
+            url, mime = host_mux(tv, r, title, subs=subs, burn=burn), "video/mpeg"
+            is_mux = True
+        else:
+            url, mime = r["url"], r["mime"]
+            if subs:
+                print("aviso: los subtitulos solo se aplican a streams que pasan por el relay", file=sys.stderr)
+    else:
+        sys.exit("not a file or a link: %s" % target)
+    if subs and burn:
+        print("subtitulos: incrustados en el video")
+    watch_cancel(tv["ip"], "replaced")
+    if is_mux and not getattr(a, "no_watch", False):
+        token = url.split("/m/", 1)[1].split("/", 1)[0] if "/m/" in url else ""
+        entry = load(REG_FILE, {}).get(token, {}) if token else {}
+        watch_publish(tv, token, url, title, mime, live=bool(entry.get("live")),
+                      resume_on_stop=bool(getattr(a, "resume_on_stop", False)))
+    try:
+        set_and_play(tv, url, title, mime, live=is_mux)
+    except Exception:
+        watch_cancel(tv["ip"], "play_failed")
+        raise
+    remember(tv)
+    print("Playing on %s: %s" % (tv["name"], title))
+
+
+def cmd_probe(a):
+    headers = {}
+    for h in getattr(a, "header", None) or []:
+        k, _, v = h.partition(":")
+        if k.strip() and v.strip():
+            headers[k.strip()] = v.strip()
+    print(json.dumps(probe_stream(a.target, headers, timeout=getattr(a, "timeout", 15))))
+
+
+# ------------------------------------------------------------------ Samsung remote
+
+class WS:
+    """Minimal websocket client, enough for the Samsung remote channel."""
+
+    def __init__(self, host, port, path, tls):
+        raw = socket.create_connection((host, port), timeout=6)
+        if tls:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            raw = ctx.wrap_socket(raw, server_hostname=host)
+        self.s = raw
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.s.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (path, host, port, key)).encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.s.recv(4096)
+            if not chunk:
+                raise RuntimeError("TV closed the connection")
+            buf += chunk
+        if b" 101 " not in buf.split(b"\r\n")[0]:
+            raise RuntimeError("TV refused the remote channel")
+        self.rest = buf.split(b"\r\n\r\n", 1)[1]
+
+    def _read(self, n):
+        while len(self.rest) < n:
+            chunk = self.s.recv(4096)
+            if not chunk:
+                raise RuntimeError("TV closed the connection")
+            self.rest += chunk
+        out, self.rest = self.rest[:n], self.rest[n:]
+        return out
+
+    def recv(self):
+        while True:
+            b1, b2 = self._read(2)
+            op, ln = b1 & 0x0F, b2 & 0x7F
+            if ln == 126:
+                ln = struct.unpack(">H", self._read(2))[0]
+            elif ln == 127:
+                ln = struct.unpack(">Q", self._read(8))[0]
+            data = self._read(ln)
+            if op == 1:
+                return data.decode(errors="replace")
+            if op == 8:
+                raise RuntimeError("TV closed the channel")
+
+    def send(self, text):
+        data = text.encode()
+        mask = os.urandom(4)
+        head = bytes([0x81])
+        if len(data) < 126:
+            head += bytes([0x80 | len(data)])
+        else:
+            head += bytes([0x80 | 126]) + struct.pack(">H", len(data))
+        self.s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def remote(tv):
+    name = base64.b64encode(b"tvcast").decode()
+    token = tv.get("ws_token", "")
+    path = "/api/v2/channels/samsung.remote.control?name=%s%s" % (name, "&token=" + token if token else "")
+    ws = WS(tv["ip"], 8002, path, True)
+    wait = 30 if not token else 6
+    ws.s.settimeout(wait)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        try:
+            msg = json.loads(ws.recv())
+        except (socket.timeout, TimeoutError):
+            break
+        ev = msg.get("event")
+        if ev == "ms.channel.connect":
+            new = (msg.get("data") or {}).get("token")
+            if new and new != token:
+                tv["ws_token"] = new
+                update_tv(tv)
+            return ws
+        if ev == "ms.channel.unauthorized":
+            raise RuntimeError("the TV did not allow the connection; accept the prompt on the screen")
+    raise RuntimeError("the TV did not answer; accept the prompt on the screen if it shows one")
+
+
+def send_key(tv, key):
+    ws = remote(tv)
+    try:
+        ws.send(json.dumps({"method": "ms.remote.control", "params": {
+            "Cmd": "Click", "DataOfCmd": key, "Option": "false", "TypeOfRemote": "SendRemoteKey"}}))
+        time.sleep(0.25)
+    finally:
+        ws.close()
+
+
+def launch_app(tv, app_id):
+    ws = remote(tv)
+    try:
+        ws.send(json.dumps({"method": "ms.channel.emit", "params": {
+            "event": "ed.apps.launch", "to": "host",
+            "data": {"action_type": "DEEP_LINK" if not app_id.startswith("org.") else "NATIVE_LAUNCH",
+                     "appId": app_id}}}))
+        time.sleep(0.4)
+    finally:
+        ws.close()
+
+
+def wake(tv):
+    mac = tv.get("mac") or mac_of(tv["ip"])
+    if not mac:
+        sys.exit("no MAC address known for %s; run `tvcast scan` while it is on" % tv["name"])
+    raw = bytes.fromhex(mac.replace(":", ""))
+    pkt = b"\xff" * 6 + raw * 16
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    for _ in range(3):
+        s.sendto(pkt, ("255.255.255.255", 9))
+        s.sendto(pkt, ("255.255.255.255", 7))
+        time.sleep(0.1)
+    s.close()
+
+
+# ------------------------------------------------------------------ status & controls
+
+def online(tv):
+    return port_open(tv["ip"], 9197, 0.6) or port_open(tv["ip"], 8001, 0.6)
+
+
+def hms_to_sec(v):
+    parts = [int(float(p)) for p in (v or "0:0:0").split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def display_name(tv):
+    if tv.get("alias"):
+        return tv["alias"]
+    same = [t for t in tvs()["tvs"] if t["name"] == tv["name"]]
+    return tv["name"] if len(same) < 2 else "%s (.%s)" % (tv["name"], tv["ip"].split(".")[-1])
+
+
+def tv_status(tv, light=False):
+    info = {"name": tv["name"], "display": display_name(tv), "ip": tv["ip"], "online": False, "state": "OFF", "title": "",
+            "position": 0, "duration": 0, "volume": -1, "muted": False,
+            "raw_state": "", "transport_status": "", "uri": ""}
+    if not online(tv):
+        return info
+    info["online"] = True
+    info["state"] = "IDLE"
+    try:
+        t = av(tv, "GetTransportInfo")
+        st = tag(t, "CurrentTransportState")
+        info["raw_state"] = st
+        info["transport_status"] = tag(t, "CurrentTransportStatus")
+        info["state"] = {"PLAYING": "PLAYING", "PAUSED_PLAYBACK": "PAUSED", "TRANSITIONING": "LOADING"}.get(st, "IDLE")
+        p = None
+        if light or info["state"] != "IDLE":
+            try:
+                p = av(tv, "GetPositionInfo")
+                info["position"] = hms_to_sec(tag(p, "RelTime"))
+                info["duration"] = hms_to_sec(tag(p, "TrackDuration"))
+                meta = tag(p, "TrackMetaData")
+                m = re.search(r"<dc:title>(.*?)</dc:title>", html.unescape(meta) if "&lt;" in meta else meta, re.S)
+                info["title"] = html.unescape(m.group(1)) if m else ""
+            except Exception:
+                pass
+        try:
+            md = av(tv, "GetMediaInfo")
+            uri = tag(md, "CurrentURI") or (tag(p, "TrackURI") if p else "")
+            info["uri"] = html.unescape(uri)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    if not light:
+        try:
+            if tv["rc_url"]:
+                info["volume"] = int(tag(rc(tv, "GetVolume", ("Channel", "Master")), "CurrentVolume") or -1)
+                info["muted"] = tag(rc(tv, "GetMute", ("Channel", "Master")), "CurrentMute") == "1"
+        except Exception:
+            pass
+    return info
+
+
+def targets(a):
+    if getattr(a, "all", False):
+        data = tvs()
+        if not data["tvs"]:
+            data = scan(quiet=True)
+        return data["tvs"]
+    return [pick(getattr(a, "tv", None))]
+
+
+def cmd_status(a):
+    data = tvs()
+    if not data["tvs"]:
+        data = scan(quiet=True)
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        out = list(ex.map(tv_status, data["tvs"]))
+    if a.json:
+        print(json.dumps(out))
+    else:
+        for s in out:
+            print("%-22s %-15s %-8s vol=%s %s" % (s["name"], s["ip"], s["state"], s["volume"], s["title"]))
+
+
+def cmd_list(a):
+    cmd_status(a)
+
+
+def cmd_simple(action):
+    def run(a):
+        for tv in targets(a):
+            if action == "pause":
+                av(tv, "Pause")
+            elif action == "resume":
+                av(tv, "Play", ("Speed", 1))
+            elif action == "stop":
+                watch_cancel(tv["ip"], "user_stop")
+                av(tv, "Stop")
+            remember(tv)
+    return run
+
+
+def cmd_unwatch(a):
+    for tv in targets(a):
+        watch_cancel(tv["ip"], "cli")
+
+
+def cmd_watch_status(a):
+    sessions = watch_load().get("sessions", {})
+    if a.json:
+        print(json.dumps(sessions, ensure_ascii=False))
+    else:
+        for ip, s in sessions.items():
+            print("%-15s %-10s %s pos=%s attempt=%s" % (
+                ip, s.get("state", ""), (s.get("title") or "")[:40],
+                s.get("last_source_pos", 0), s.get("attempt", 0)))
+
+
+def _watch_same_stream(uri, stream_url):
+    return uri.split("?", 1)[0] == stream_url.split("?", 1)[0]
+
+
+def _watch_backoff(attempt):
+    if attempt <= 0:
+        return 0
+    return min(30, 3 * (2 ** min(attempt - 1, 4))) * random.uniform(0.8, 1.2)
+
+
+def watch_tick(tv_ip, offline):
+    s = watch_session(tv_ip)
+    if not s or s.get("state") in TERMINAL_WATCH:
+        offline.pop(tv_ip, None)
+        return
+    tv = next((t for t in tvs().get("tvs", []) if t.get("ip") == tv_ip), None)
+    if not tv:
+        watch_cancel(tv_ip, "tv_removed")
+        return
+    token = s.get("token", "")
+    stream_url = s.get("stream_url", "")
+    info = tv_status(tv, light=True)
+    now = time.time()
+    uri = info.get("uri") or ""
+    if uri and stream_url and not _watch_same_stream(uri, stream_url):
+        watch_cancel(tv_ip, "replaced")
+        watch_log({"event": "cancel", "tv": tv_ip, "reason": "replaced", "uri": uri[:200]})
+        return
+    if not info.get("online"):
+        count = offline.get(tv_ip, 0) + 1
+        offline[tv_ip] = count
+        if count >= 2:
+            def mark(ss):
+                if not ss.get("first_failure_at"):
+                    ss["first_failure_at"] = now
+                    ss["deadline"] = now + WATCH_DEADLINE
+                ss["offline_since"] = ss.get("offline_since") or now
+                if ss.get("deadline") and now > ss["deadline"]:
+                    ss["state"] = "failed"
+                    ss["ended_reason"] = "deadline"
+            watch_mutate(tv_ip, token, mark)
+            if s.get("deadline") and now > s["deadline"]:
+                watch_log({"event": "failed", "tv": tv_ip, "reason": "deadline"})
+        return
+    offline[tv_ip] = 0
+    was_offline = bool(s.get("offline_since"))
+    if was_offline:
+        def online_again(ss):
+            ss["offline_since"] = 0
+            ss["grace_until"] = now + LOAD_GRACE
+        watch_mutate(tv_ip, token, online_again)
+        s["offline_since"] = 0
+        s["grace_until"] = now + LOAD_GRACE
+
+    raw = info.get("raw_state") or ""
+    tstat = info.get("transport_status") or ""
+    pos = int(info.get("position") or 0)
+    if raw in ("PLAYING", "PAUSED_PLAYBACK"):
+        if now >= s.get("suppress_pos_until", 0) and pos > 0:
+            src_pos = int(s.get("base_offset", 0)) + pos
+            def playing(ss):
+                ss["last_source_pos"] = src_pos
+                ss["last_tv_pos"] = pos
+                ss["last_pos_at"] = now
+                ss["state"] = "playing" if raw == "PLAYING" else "paused"
+                if ss.get("last_reissue_at") and now - ss["last_reissue_at"] > 15:
+                    ss["attempt"] = 0
+                    ss["fail_count"] = 0
+                    ss["first_failure_at"] = 0
+                    ss["deadline"] = 0
+            watch_mutate(tv_ip, token, playing)
+        else:
+            watch_mutate(tv_ip, token,
+                         lambda ss: ss.update(state="playing" if raw == "PLAYING" else "paused"))
+        return
+
+    failure = None
+    if tstat == "ERROR_OCCURRED":
+        failure = "tv_error"
+    elif raw in ("TRANSITIONING",):
+        if now < s.get("grace_until", 0):
+            return
+        failure = "loading_timeout"
+    elif raw in ("STOPPED", "IDLE") or not raw:
+        if was_offline:
+            failure = "offline_return"
+        elif s.get("resume_on_stop"):
+            failure = "clean_stop"
+        else:
+            watch_cancel(tv_ip, "clean_stop")
+            watch_log({"event": "cancel", "tv": tv_ip, "reason": "clean_stop"})
+            return
+    else:
+        if now < s.get("grace_until", 0):
+            return
+        failure = "state_" + raw
+
+    first = s.get("first_failure_at") or now
+    deadline = s.get("deadline") or (first + WATCH_DEADLINE)
+    if now > deadline:
+        watch_mutate(tv_ip, token, lambda ss: ss.update(state="failed", ended_reason="deadline"))
+        watch_log({"event": "failed", "tv": tv_ip, "reason": "deadline"})
+        return
+    if s.get("fail_count", 0) >= 2 and now - s.get("last_probe_at", 0) > 30:
+        entry = load(REG_FILE, {}).get(token, {})
+        mux = entry.get("mux") or {}
+        if mux.get("video"):
+            result = probe_stream(mux["video"], mux.get("headers") or {}, timeout=8)
+            watch_mutate(tv_ip, token, lambda ss: ss.update(last_probe_at=now))
+            if result.get("reason") in ("gone", "no-media"):
+                watch_mutate(tv_ip, token,
+                             lambda ss: ss.update(state="expired", ended_reason=result.get("reason")))
+                watch_log({"event": "expired", "tv": tv_ip, "reason": result.get("reason"),
+                           "error": (result.get("error") or "")[:200]})
+                return
+    if now < s.get("next_attempt_at", 0):
+        return
+    entry = load(REG_FILE, {}).get(token, {})
+    live = bool(s.get("live") or entry.get("live"))
+    offset = 0 if live else max(0, int(s.get("last_source_pos", 0)) - RESUME_REWIND)
+    same = 0
+    if not live and s.get("last_reissue_offset", -1) >= 0 and abs(offset - s["last_reissue_offset"]) <= 2:
+        same = int(s.get("same_offset", 0)) + 1
+        if same >= 2:
+            offset += 10
+        if same >= 4:
+            watch_mutate(tv_ip, token, lambda ss: ss.update(state="failed", ended_reason="stale_offset"))
+            watch_log({"event": "failed", "tv": tv_ip, "reason": "stale_offset", "offset": offset})
+            return
+    url = stream_url + (("?t=%d" % offset) if offset >= 2 else "")
+    attempt = int(s.get("attempt", 0)) + 1
+
+    def pre(ss):
+        ss["state"] = "retrying"
+        ss["attempt"] = attempt
+        ss["fail_count"] = int(ss.get("fail_count", 0)) + 1
+        ss["first_failure_at"] = ss.get("first_failure_at") or first
+        ss["deadline"] = ss.get("deadline") or deadline
+        ss["last_reissue_at"] = now
+        ss["last_reissue_offset"] = offset
+        ss["same_offset"] = same
+        ss["next_attempt_at"] = now + _watch_backoff(attempt)
+        ss["base_offset"] = offset
+        ss["suppress_pos_until"] = now + 8
+        ss["grace_until"] = now + LOAD_GRACE
+        ss["last_kind"] = failure
+
+    watch_mutate(tv_ip, token, pre)
+    current = watch_session(tv_ip)
+    if not current or current.get("token") != token or current.get("state") in TERMINAL_WATCH:
+        return
+    try:
+        set_and_play(tv, url, s.get("title") or "", s.get("mime") or "video/mpeg", live=True)
+        watch_log({"event": "reissue", "tv": tv_ip, "offset": offset, "attempt": attempt, "reason": failure})
+    except Exception as e:
+        watch_log({"event": "reissue_error", "tv": tv_ip, "offset": offset, "error": str(e)[:200]})
+
+
+def watchdog_loop():
+    offline = {}
+    while True:
+        try:
+            sessions = watch_load().get("sessions", {})
+            for ip in list(sessions.keys()):
+                try:
+                    watch_tick(ip, offline)
+                except Exception as e:
+                    watch_log({"event": "tick_error", "tv": ip, "error": str(e)[:200]})
+        except Exception as e:
+            watch_log({"event": "watchdog_error", "error": str(e)[:200]})
+        time.sleep(WATCH_POLL)
+
+
+def cmd_seek(a):
+    for tv in targets(a):
+        if a.position[0] in "+-":
+            now = hms_to_sec(tag(av(tv, "GetPositionInfo"), "RelTime"))
+            sec = max(0, now + int(float(a.position)))
+        else:
+            sec = hms_to_sec(a.position) if ":" in a.position else int(float(a.position))
+        av(tv, "Seek", ("Unit", "REL_TIME"), ("Target", "%02d:%02d:%02d" % (sec // 3600, sec % 3600 // 60, sec % 60)))
+
+
+def cmd_volume(a):
+    for tv in targets(a):
+        cur = int(tag(rc(tv, "GetVolume", ("Channel", "Master")), "CurrentVolume") or 0)
+        v = a.level
+        new = cur + int(v) if v[0] in "+-" else int(v)
+        new = max(0, min(100, new))
+        rc(tv, "SetVolume", ("Channel", "Master"), ("DesiredVolume", new))
+        print(new)
+
+
+def cmd_mute(a):
+    for tv in targets(a):
+        cur = tag(rc(tv, "GetMute", ("Channel", "Master")), "CurrentMute") == "1"
+        rc(tv, "SetMute", ("Channel", "Master"), ("DesiredMute", 0 if cur else 1))
+
+
+def cmd_power(a):
+    for tv in targets(a):
+        if a.state == "on":
+            wake(tv)
+            print("wake-on-LAN sent to %s" % tv["name"])
+        else:
+            send_key(tv, "KEY_POWER")
+            print("power key sent to %s" % tv["name"])
+
+
+def cmd_key(a):
+    for tv in targets(a):
+        send_key(tv, a.key if a.key.startswith("KEY_") else "KEY_" + a.key.upper())
+
+
+def cmd_app(a):
+    app = APPS.get(a.name.lower(), a.name)
+    for tv in targets(a):
+        launch_app(tv, app)
+
+
+def cmd_name(a):
+    tv = pick(a.target)
+    tv["alias"] = a.alias
+    update_tv(tv)
+    print("%s is now '%s'" % (tv["ip"], a.alias))
+
+
+def portal_pick():
+    """Open the desktop file chooser (xdg portal) and return the chosen path or ''."""
+    token = "tvcast" + secrets.token_hex(4)
+    mon = subprocess.Popen(["gdbus", "monitor", "--session", "--dest", "org.freedesktop.portal.Desktop"],
+                           stdout=subprocess.PIPE, text=True)
+    try:
+        time.sleep(0.3)
+        subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.portal.Desktop",
+                        "--object-path", "/org/freedesktop/portal/desktop",
+                        "--method", "org.freedesktop.portal.FileChooser.OpenFile", "", "Send to TV",
+                        "{'handle_token': <'%s'>, 'multiple': <false>}" % token],
+                       capture_output=True, text=True, check=True)
+        for line in mon.stdout:
+            if "Response" in line and token in line:
+                m = re.search(r"'(file://[^']+)'", line)
+                return urllib.parse.unquote(m.group(1)[7:]) if m else ""
+    finally:
+        mon.terminate()
+    return ""
+
+
+def cmd_pick(a):
+    path = portal_pick()
+    if not path:
+        return
+    a.target = path
+    cmd_play(a)
+
+
+def cmd_clip(a):
+    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True).stdout.split()
+    if any(t.startswith("image/") for t in types) and "text/uri-list" not in types:
+        t = next(t for t in types if t.startswith("image/"))
+        path = os.path.join(STATE, "clipboard." + (mimetypes.guess_extension(t) or ".png").lstrip("."))
+        with open(path, "wb") as f:
+            f.write(subprocess.run(["wl-paste", "--type", t], capture_output=True).stdout)
+        a.target = path
+        return cmd_play(a)
+    text = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True).stdout.strip()
+    if text.startswith("file://"):
+        text = urllib.parse.unquote(text.splitlines()[0][7:])
+    if not text:
+        sys.exit("the clipboard is empty")
+    a.target = text.splitlines()[0]
+    cmd_play(a)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="tvcast", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, *args, **kw):
+        sp = sub.add_parser(name)
+        for spec in args:
+            sp.add_argument(*spec[0], **spec[1])
+        sp.add_argument("--tv", help="name part or IP")
+        sp.add_argument("--all", action="store_true", help="every known TV")
+        sp.set_defaults(fn=fn)
+        return sp
+
+    pos = lambda n, **k: ((n,), k)
+    flag = lambda n, **k: ((n,), k)
+    add("scan", lambda a: scan())
+    add("list", cmd_list, flag("--json", action="store_true"))
+    add("status", cmd_status, flag("--json", action="store_true"))
+    add("play", cmd_play, pos("target"), flag("--title"), flag("--header", action="append", default=[]),
+        flag("--stream", action="store_true", help="the link is a raw media stream, do not run yt-dlp"),
+        flag("--subs", help="subtitulo .srt local o URL para la TV"),
+        flag("--subs-imdb", help="buscar subtitulos en español por IMDb ID"),
+        flag("--subs-external", action="store_true", help="enviar el SRT como pista externa en vez de incrustarlo"),
+        flag("--no-watch", action="store_true", help="no reconectar automaticamente si se corta"),
+        flag("--resume-on-stop", action="store_true", help="reconectar tambien tras un Stop limpio de la TV"))
+    add("probe", cmd_probe, pos("target"), flag("--header", action="append", default=[]),
+        flag("--timeout", type=int, default=15))
+    add("unwatch", cmd_unwatch)
+    add("watch-status", cmd_watch_status, flag("--json", action="store_true"))
+    for name in ("pause", "resume", "stop"):
+        add(name, cmd_simple(name))
+    add("seek", cmd_seek, pos("position"))
+    add("volume", cmd_volume, pos("level"))
+    add("mute", cmd_mute)
+    add("power", cmd_power, pos("state", choices=["on", "off"]))
+    add("key", cmd_key, pos("key"))
+    add("app", cmd_app, pos("name"))
+    add("name", cmd_name, pos("target"), pos("alias"))
+    add("pick", cmd_pick)
+    add("clip", cmd_clip)
+    add("serve", lambda a: serve())
+    a = p.parse_args()
+    try:
+        a.fn(a)
+    except RuntimeError as e:
+        sys.exit(str(e))
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit("could not reach the TV (%s); is it on?" % e)
+
+
+if __name__ == "__main__":
+    main()

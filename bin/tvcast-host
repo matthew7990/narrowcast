@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Native messaging host: lets the "Send to TV" Chrome extension talk to tvcast.
+
+Chrome starts one instance per message and speaks length-prefixed JSON on
+stdin/stdout. Only a closed set of actions is accepted and tvcast is always run
+without a shell, so a web page can never reach it (only the extension can).
+"""
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+
+BIN = os.path.expanduser("~/.local/bin/tvcast")
+CONTROLS = {"pause": [], "resume": [], "stop": [], "mute": [], "unwatch": []}
+SAFE_HEADERS = {"referer", "origin", "user-agent", "cookie", "authorization", "accept-language"}
+
+
+def read():
+    raw = sys.stdin.buffer.read(4)
+    if len(raw) < 4:
+        return None
+    n = struct.unpack("=I", raw)[0]
+    return json.loads(sys.stdin.buffer.read(n))
+
+
+def send(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(struct.pack("=I", len(data)) + data)
+    sys.stdout.buffer.flush()
+
+
+def run(args, timeout):
+    r = subprocess.run([BIN] + args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def tv_args(msg):
+    tv = str(msg.get("tv") or "")
+    if msg.get("all"):
+        return ["--all"]
+    if tv:
+        if not re.fullmatch(r"[0-9.]{7,15}", tv):
+            raise ValueError("invalid TV")
+        return ["--tv", tv]
+    return []
+
+
+def handle(msg):
+    action = msg.get("action")
+    if action == "status":
+        rc, out, err = run(["status", "--json"], 40)
+        return {"ok": rc == 0, "tvs": json.loads(out) if rc == 0 and out else [], "message": err}
+    if action == "scan":
+        rc, out, err = run(["scan"], 120)
+        return {"ok": rc == 0, "message": out or err}
+    if action == "play":
+        url = str(msg.get("url") or "")
+        if not re.match(r"^https?://", url):
+            raise ValueError("only http(s) links can be sent")
+        args = ["play", url, "--title", str(msg.get("title") or "")[:200]]
+        if msg.get("stream"):
+            args.append("--stream")
+            for k, v in (msg.get("headers") or {}).items():
+                if str(k).lower() in SAFE_HEADERS and "\n" not in str(v) and "\r" not in str(v):
+                    args += ["--header", "%s: %s" % (k, v)]
+        if msg.get("subs"):
+            imdb = str(msg.get("imdb") or "")
+            if re.fullmatch(r"\d{1,10}", imdb):
+                args += ["--subs-imdb", imdb]
+        if msg.get("resume") is False:
+            args.append("--no-watch")
+        if msg.get("resumeOnStop"):
+            args.append("--resume-on-stop")
+        rc, out, err = run(args + tv_args(msg), 150)
+        return {"ok": rc == 0, "message": out if rc == 0 else (err or out)}
+    if action == "probe":
+        url = str(msg.get("url") or "")
+        if not re.match(r"^https?://", url):
+            raise ValueError("only http(s) links can be checked")
+        args = ["probe", url]
+        for k, v in (msg.get("headers") or {}).items():
+            if str(k).lower() in SAFE_HEADERS and "\n" not in str(v) and "\r" not in str(v):
+                args += ["--header", "%s: %s" % (k, v)]
+        rc, out, err = run(args, 35)
+        if rc != 0:
+            return {"ok": False, "message": err or out}
+        try:
+            return json.loads(out)
+        except ValueError:
+            return {"ok": False, "message": out or err}
+    if action == "control":
+        cmd = str(msg.get("cmd") or "")
+        if cmd in CONTROLS:
+            rc, out, err = run([cmd] + tv_args(msg), 20)
+        elif cmd == "volume" and re.fullmatch(r"[+-]?\d{1,3}", str(msg.get("value", ""))):
+            rc, out, err = run(["volume", str(msg["value"])] + tv_args(msg), 20)
+        else:
+            raise ValueError("unknown control")
+        return {"ok": rc == 0, "message": out if rc == 0 else (err or out)}
+    raise ValueError("unknown action")
+
+
+def main():
+    msg = read()
+    if msg is None:
+        return
+    try:
+        send(handle(msg))
+    except Exception as e:  # report instead of dying so the extension can show it
+        send({"ok": False, "message": str(e)})
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,9 @@
+{
+  "name": "com.matthew.tvcast",
+  "description": "tvcast: send content to the TVs on the local network",
+  "path": "~/.local/bin/tvcast-host",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://pepodeodbjklbcmdhphoglckflhlmcnf/"
+  ]
+}

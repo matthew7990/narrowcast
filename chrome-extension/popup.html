@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>Enviar a TV</h1>
+    <button id="rescan" title="Buscar TVs" aria-label="Buscar TVs">&#8635;</button>
+  </header>
+
+  <div id="tvs" class="chips"></div>
+  <section id="now" class="card" hidden>
+    <div id="nowTitle" class="title"></div>
+    <div id="nowSub" class="sub"></div>
+    <div class="controls">
+      <button data-cmd="pause" title="Pausa" aria-label="Pausar">&#10074;&#10074;</button>
+      <button data-cmd="resume" title="Reanudar" aria-label="Reanudar">&#9654;</button>
+      <button data-cmd="stop" title="Detener" aria-label="Detener">&#9632;</button>
+      <button data-cmd="volume" data-value="-5" title="Bajar volumen" aria-label="Bajar volumen">&#8722;</button>
+      <button data-cmd="volume" data-value="+5" title="Subir volumen" aria-label="Subir volumen">+</button>
+      <button data-cmd="mute" title="Silencio" aria-label="Silenciar">&#128263;</button>
+    </div>
+  </section>
+
+  <h2>Detectado en esta pestaña</h2>
+  <ul id="streams"></ul>
+  <p id="empty" class="hint" hidden>Todavía no detecté ningún video. Dale play en la página y aparecerá acá.</p>
+
+  <label id="subsRow" class="subs" hidden>
+    <input type="checkbox" id="subs" checked> Subtítulos en español
+  </label>
+
+  <label class="subs">
+    <input type="checkbox" id="autoResume" checked> Reconectar si se corta
+  </label>
+
+  <button id="sendPage" class="primary">Enviar esta página</button>
+  <p class="hint">Para YouTube y sitios compatibles, enviar la página suele andar mejor.</p>
+  <p id="msg" class="msg" hidden></p>
+  <script src="popup.js"></script>
+</body>
+</html>
