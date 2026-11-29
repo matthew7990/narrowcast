@@ -33,7 +33,8 @@ def tick(tok,live):
 s1=tick('abcdef0123456789abcd',True); s2=tick('abcdef0123456789abce',False)
 out['watchdog_live_offset0']=seen[0]==s1
 out['watchdog_vod_resume']=seen[1]==s2+'?t=498'
-out['mime_ts']='video/mp2t'
+out['mime_ts']=m.dlna_file_mime('x.ts')
+out['mime_mkv']=m.dlna_file_mime('x.mkv')
 out['ok']=out['cache_concurrent_entries']==4 and out['cache_corrupt_safe'] and out['watchdog_live_offset0'] and out['watchdog_vod_resume']
 print(json.dumps(out,indent=2))
 raise SystemExit(0 if out['ok'] else 1)

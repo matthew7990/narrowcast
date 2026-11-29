@@ -18,6 +18,9 @@ Samsung remote API. Only the Python standard library is used.
   tvcast power on|off             wake-on-LAN / power key
   tvcast key <KEY_...>            remote control key (KEY_HOME, KEY_UP, ...)
   tvcast app <youtube|netflix|prime|disney|browser|id>
+  tvcast open <url>                open a URL in the TV browser
+  tvcast mirror                    mirror the Wayland screen
+  tvcast webcam                    stream the webcam
   tvcast name <tv> <alias>        give a TV a friendly name (two identical models)
   tvcast pick [--tv N]            choose a file in a dialog and send it
   tvcast clip [--tv N]            send whatever is on the clipboard (link, path or image)
@@ -996,6 +999,8 @@ def fast_hls_candidate(mux, burn=False, offset=0):
     if burn or mux.get("audio") or offset >= 2:
         return False
     video = (mux.get("video") or "").lower()
+    if not video.startswith(("http://", "https://")):
+        return False
     if ".m3u8" in video:
         return True
     path = urllib.parse.urlparse(video).path
@@ -1177,6 +1182,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return opts
 
         def command(encode):
+            if mux.get("process_cmd"):
+                return list(mux["process_cmd"])
             cmd = ["ffmpeg", "-loglevel", "error", "-headers", hdr]
             if vaapi and not encode:
                 cmd += ["-vaapi_device", VAAPI_DEVICE]
@@ -1212,7 +1219,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log = open(FFMPEG_LOG, "ab", buffering=0)
             cmd = command(encode)
             log.write(("=== %s\n%s\n" % (time.strftime("%H:%M:%S"), " ".join(cmd))).encode())
-            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log)
+            env = os.environ.copy()
+            env.update(mux.get("env") or {})
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log, env=env)
             p._log = log
             return p
 
@@ -1646,14 +1655,39 @@ def shift_subs(src, offset):
     return out
 
 
+def dlna_file_mime(path):
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    lower = path.lower()
+    if lower.endswith(".mkv"):
+        return "video/x-mkv"
+    if lower.endswith((".ts", ".m2ts")):
+        return "video/mpeg"
+    return mime
+
+
+def prepare_image_for_tv(path):
+    """Convert still images the TV does not advertise, currently GIF and WebP, to PNG."""
+    if not path.lower().endswith((".gif", ".webp")):
+        return path
+    out_dir = os.path.join(STATE, "converted")
+    os.makedirs(out_dir, exist_ok=True)
+    key = hashlib.sha1((os.path.abspath(path) + str(os.path.getmtime(path))).encode()).hexdigest()[:16]
+    out = os.path.join(out_dir, key + ".png")
+    if os.path.isfile(out):
+        return out
+    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-frames:v", "1", out],
+                       capture_output=True, text=True, timeout=20)
+    if r.returncode != 0 or not os.path.isfile(out):
+        raise RuntimeError("could not convert image for the TV: %s" % (r.stderr.strip() or path))
+    return out
+
+
 def host_file(path, tv, subs=None):
     ensure_server()
     path = os.path.abspath(path)
-    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-    if path.lower().endswith(".mkv"):
-        mime = "video/x-matroska"
-    elif path.lower().endswith((".ts", ".m2ts")):
-        mime = "video/mp2t"
+    if mimetypes.guess_type(path)[0] in ("image/gif", "image/webp"):
+        path = prepare_image_for_tv(path)
+    mime = dlna_file_mime(path)
     token = hashlib.sha1(path.encode()).hexdigest()[:16] + secrets.token_hex(4)
     local = local_ip_for(tv["ip"])
     entry = {"path": path, "mime": mime}
@@ -2156,13 +2190,15 @@ def send_key(tv, key):
         ws.close()
 
 
-def launch_app(tv, app_id):
+def launch_app(tv, app_id, meta_tag=""):
     ws = remote(tv)
+    data = {"action_type": "DEEP_LINK" if not app_id.startswith("org.") else "NATIVE_LAUNCH",
+            "appId": app_id}
+    if meta_tag:
+        data["metaTag"] = meta_tag
     try:
         ws.send(json.dumps({"method": "ms.channel.emit", "params": {
-            "event": "ed.apps.launch", "to": "host",
-            "data": {"action_type": "DEEP_LINK" if not app_id.startswith("org.") else "NATIVE_LAUNCH",
-                     "appId": app_id}}}))
+            "event": "ed.apps.launch", "to": "host", "data": data}}))
         time.sleep(0.4)
     finally:
         ws.close()
@@ -2320,6 +2356,97 @@ def cmd_doctor(a):
         print("doctor: %d required component(s) missing" % failures)
         sys.exit(1)
     print("doctor: ready")
+
+
+def capture_env():
+    keys = ("HOME", "USER", "PATH", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+    return {k: os.environ[k] for k in keys if os.environ.get(k)}
+
+
+def play_process_mux(tv, mux, title):
+    url, mime = host_mux(tv, mux, title)
+    watch_cancel(tv["ip"], "replaced")
+    token = url.split("/m/", 1)[1].split("/", 1)[0] if "/m/" in url else ""
+    watch_publish(tv, token, url, title, mime, live=True)
+    try:
+        set_and_play(tv, url, title, mime, live=True)
+    except Exception:
+        watch_cancel(tv["ip"], "play_failed")
+        raise
+    remember(tv)
+    print("Playing on %s: %s" % (tv["name"], title))
+
+
+def valid_fps(value):
+    fps = int(value)
+    if not 1 <= fps <= 60:
+        sys.exit("fps must be between 1 and 60")
+    return fps
+
+
+def monitor_audio_source():
+    try:
+        out = subprocess.run(["pactl", "list", "sources", "short"], capture_output=True, text=True, timeout=3).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].endswith(".monitor"):
+                return parts[1]
+    except Exception:
+        pass
+    return ""
+
+
+def cmd_mirror(a):
+    exe = shutil.which("wf-recorder")
+    if not exe:
+        sys.exit("wf-recorder is required for Wayland screen mirroring")
+    fps = valid_fps(a.fps)
+    cmd = [exe, "-y", "-m", "mpegts", "-c", "libx264", "-r", str(fps), "-D"]
+    if a.output:
+        cmd += ["-o", a.output]
+    if a.geometry:
+        if not re.fullmatch(r"\d+,\d+ \d+x\d+", a.geometry):
+            sys.exit("geometry must look like 'x,y WxH'")
+        cmd += ["-g", a.geometry]
+    if a.audio:
+        source = monitor_audio_source()
+        cmd += ["--audio=" + source if source else "--audio"]
+    cmd += ["-f", "/dev/stdout"]
+    title = a.title or "Screen mirror"
+    mux = {"video": "capture://screen", "audio": None, "headers": {},
+           "process_cmd": cmd, "env": capture_env()}
+    for tv in targets(a):
+        play_process_mux(tv, mux, title)
+
+
+def cmd_webcam(a):
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        sys.exit("ffmpeg is required for webcam streaming")
+    if not os.path.exists(a.device):
+        sys.exit("webcam device not found: %s" % a.device)
+    if not re.fullmatch(r"\d{2,5}x\d{2,5}", a.size):
+        sys.exit("size must look like 1280x720")
+    fps = valid_fps(a.fps)
+    cmd = [exe, "-hide_banner", "-loglevel", "error", "-f", "v4l2",
+           "-framerate", str(fps), "-video_size", a.size, "-i", a.device,
+           "-map", "0:v:0", "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+           "-pix_fmt", "yuv420p", "-an", "-muxdelay", "0", "-f", "mpegts", "pipe:1"]
+    title = a.title or "Webcam"
+    mux = {"video": "capture://webcam", "audio": None, "headers": {},
+           "process_cmd": cmd, "env": capture_env()}
+    for tv in targets(a):
+        play_process_mux(tv, mux, title)
+
+
+def cmd_open(a):
+    url = a.url
+    if not re.match(r"^https?://", url):
+        sys.exit("only http(s) URLs can be opened in the TV browser")
+    for tv in targets(a):
+        launch_app(tv, "org.tizen.browser", url)
+        remember(tv)
+        print("Opened on %s: %s" % (tv["name"], url))
 
 
 def cmd_simple(action):
@@ -2664,6 +2791,11 @@ def main():
     add("power", cmd_power, pos("state", choices=["on", "off"]))
     add("key", cmd_key, pos("key"))
     add("app", cmd_app, pos("name"))
+    add("open", cmd_open, pos("url"))
+    add("mirror", cmd_mirror, flag("--output"), flag("--geometry"), flag("--title"),
+        flag("--fps", type=int, default=15), flag("--audio", action="store_true"))
+    add("webcam", cmd_webcam, flag("--device", default="/dev/video0"), flag("--size", default="1280x720"),
+        flag("--fps", type=int, default=15), flag("--title"))
     add("name", cmd_name, pos("target"), pos("alias"))
     add("pick", cmd_pick)
     add("clip", cmd_clip)

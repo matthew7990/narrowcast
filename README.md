@@ -62,6 +62,10 @@ Rust would reduce process startup and memory use, and a single static binary wou
 ## Features
 
 - Detects HLS, DASH, progressive video, and audio in Chrome/Chromium tabs.
+- Mirrors a Wayland screen through `wf-recorder` as MPEG-TS.
+- Streams a local webcam through v4l2/ffmpeg.
+- Opens URLs and dashboards directly in the Samsung Tizen browser.
+- Plays images and audio supported by the TV, converting GIF/WebP stills to PNG.
 - Ranks **HD/FHD/UHD** streams when the master playlist declares `RESOLUTION`.
 - Uses the real tab/player title instead of inventing names from URLs.
 - Verifies streams in the background; the popup does not block on probing.
@@ -162,6 +166,18 @@ tvcast resume
 tvcast stop
 tvcast volume +5
 tvcast mute
+
+# Open a dashboard or page in the TV browser
+tvcast open 'https://example.com/dashboard'
+
+# Mirror the Wayland screen
+tvcast mirror --fps 15
+
+# Mirror with audio when a PipeWire monitor source exists
+tvcast mirror --fps 15 --audio
+
+# Stream the webcam
+tvcast webcam --device /dev/video0 --size 1280x720 --fps 15
 ```
 
 ## Project layout
@@ -198,6 +214,7 @@ Local end-to-end HLS relay test; requires `ffmpeg`:
 
 ```bash
 python3 tests/test_hls_e2e.py
+python3 tests/test_process_e2e.py
 ```
 
 ## License
