@@ -12,13 +12,13 @@ for browser in google-chrome chromium; do
     "$ROOT/native-messaging/com.matthew.tvcast.json" > "$dir/com.matthew.tvcast.json"
 done
 cat <<MSG
-Señal instalado. El comando disponible es tvcast.
+Narrowcast installed. The available command is tvcast.
 
-Extensión de Chrome:
-1. Abrí chrome://extensions
-2. Activá "Modo desarrollador"
-3. "Cargar extensión sin empaquetar" y elegí:
+Chrome extension:
+1. Open chrome://extensions
+2. Enable "Developer mode"
+3. Choose "Load unpacked" and select:
    $HOME/.local/share/tvcast/chrome-extension
 
-La extensión conserva su ID estable para que el puente nativo funcione.
+The extension keeps its stable ID so the native bridge keeps working.
 MSG

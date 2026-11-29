@@ -159,7 +159,7 @@ function native(msg) {
   return new Promise((resolve) => {
     chrome.runtime.sendNativeMessage(HOST, msg, (resp) => {
       if (chrome.runtime.lastError) resolve({ ok: false, message: chrome.runtime.lastError.message });
-      else resolve(resp || { ok: false, message: "Sin respuesta del puente local" });
+      else resolve(resp || { ok: false, message: "No response from the local bridge" });
     });
   });
 }
@@ -174,9 +174,9 @@ function notify(title, message) {
 }
 
 async function sendPage(tab) {
-  notify("Enviando a la TV…", tab.title || tab.url);
+  notify("Sending to the TV…", tab.title || tab.url);
   const r = await native({ action: "play", url: tab.url, title: tab.title, tv: await selectedTv() });
-  notify(r.ok ? "Enviado a la TV" : "No se pudo enviar", r.message);
+  notify(r.ok ? "Sent to the TV" : "Could not send", r.message);
 }
 
 async function sendStream(entry, tab) {
@@ -187,15 +187,15 @@ async function sendStream(entry, tab) {
   const msg = { action: "play", url: entry.url, stream: true, headers: entry.headers, title: (tab && tab.title) || entry.file, tv: await selectedTv(), resume: settings.autoresume !== false };
   if (imdb) { msg.subs = true; msg.imdb = imdb; }
   const r = await native(msg);
-  notify(r.ok ? "Enviado a la TV" : "No se pudo enviar", r.message);
+  notify(r.ok ? "Sent to the TV" : "Could not send", r.message);
 }
 
 // ---- context menu
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({ id: "tv-page", title: "Enviar esta página a la TV", contexts: ["page"] });
-  chrome.contextMenus.create({ id: "tv-media", title: "Enviar este video a la TV", contexts: ["video", "audio"] });
-  chrome.contextMenus.create({ id: "tv-link", title: "Enviar este link a la TV", contexts: ["link"] });
+  chrome.contextMenus.create({ id: "tv-page", title: "Send this page to the TV", contexts: ["page"] });
+  chrome.contextMenus.create({ id: "tv-media", title: "Send this video to the TV", contexts: ["video", "audio"] });
+  chrome.contextMenus.create({ id: "tv-link", title: "Send this link to the TV", contexts: ["link"] });
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

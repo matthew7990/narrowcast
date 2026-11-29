@@ -1389,7 +1389,7 @@ def resolve_subtitles(imdb):
     """Pick a Spanish subtitle download URL from OpenSubtitles for an IMDb id."""
     imdb = str(imdb or "").strip()
     if not re.fullmatch(r"\d{1,10}", imdb):
-        print("aviso: IMDb invalido: %s" % imdb)
+        print("warning: invalid IMDb id: %s" % imdb)
         return None
     req = urllib.request.Request("https://rest.opensubtitles.org/search/imdbid-%s" % imdb, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
@@ -1399,10 +1399,10 @@ def resolve_subtitles(imdb):
         with urllib.request.urlopen(req, timeout=20) as r:
             results = json.load(r)
     except Exception as e:
-        print("aviso: no se pudieron consultar los subtitulos: %s" % e)
+        print("warning: could not query subtitles: %s" % e)
         return None
     if not isinstance(results, list) or not results:
-        print("aviso: no hay subtitulos para IMDb %s" % imdb)
+        print("warning: no subtitles found for IMDb %s" % imdb)
         return None
 
     def score(s):
@@ -1417,7 +1417,7 @@ def resolve_subtitles(imdb):
                  and s.get("SubDownloadLink")]
         if items:
             return max(items, key=score)["SubDownloadLink"]
-    print("aviso: no hay subtitulos en español para IMDb %s" % imdb)
+    print("warning: no Spanish subtitles found for IMDb %s" % imdb)
     return None
 
 
@@ -1466,7 +1466,7 @@ def resolve_subtitles_by_title(title):
         season, episode = int(se.group(1)), int(se.group(2))
         show = t[:se.start()].strip(" -|:.")
         if not show:
-            print("aviso: no pude identificar la serie en el titulo")
+            print("warning: could not identify the series in the title")
             return None
         show_key = show.lower()
         results = _opensubtitles_get("query-%s/season-%d/episode-%d" % (urllib.parse.quote(show_key), season, episode))
@@ -1493,11 +1493,11 @@ def resolve_subtitles_by_title(title):
             candidates.append((year, _source_rank(s.get("MovieReleaseName")), _lang_rank(lang),
                                int(s.get("SubDownloadsCnt") or 0), s))
         if not candidates:
-            print("aviso: no encontre subtitulos para %s S%02dE%02d" % (show, season, episode))
+            print("warning: no subtitles found for %s S%02dE%02d" % (show, season, episode))
             return None
         candidates.sort(key=lambda c: c[:4], reverse=True)
         best = candidates[0][4]
-        print("subtitulos: %s (%s S%02dE%02d)" % (best.get("MovieReleaseName") or best.get("SubFileName"),
+        print("subtitles: %s (%s S%02dE%02d)" % (best.get("MovieReleaseName") or best.get("SubFileName"),
                                                   show, season, episode))
         return best["SubDownloadLink"]
 
@@ -1525,11 +1525,11 @@ def resolve_subtitles_by_title(title):
             candidates.append((year, _source_rank(s.get("MovieReleaseName")), _lang_rank(lang),
                                int(s.get("SubDownloadsCnt") or 0), s))
     if not candidates:
-        print("aviso: no encontre subtitulos por titulo: %s" % t)
+        print("warning: no subtitles found by title: %s" % t)
         return None
     candidates.sort(key=lambda c: c[:4], reverse=True)
     best = candidates[0][4]
-    print("subtitulos: %s (%s %s)" % (best.get("MovieReleaseName") or best.get("SubFileName"),
+    print("subtitles: %s (%s %s)" % (best.get("MovieReleaseName") or best.get("SubFileName"),
                                       best.get("SubLanguageID"), best.get("MovieYear")))
     return best["SubDownloadLink"]
 
@@ -1552,11 +1552,11 @@ def prepare_subs(src, headers=None):
         else:
             path = os.path.expanduser(src)
             if not os.path.isfile(path):
-                sys.exit("subtitulo no encontrado: %s" % path)
+                sys.exit("subtitle not found: %s" % path)
             with open(path, "rb") as f:
                 data = f.read()
     except (urllib.error.URLError, OSError) as e:
-        sys.exit("no se pudo descargar el subtitulo: %s" % e)
+        sys.exit("could not download subtitle: %s" % e)
     if data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
     try:
@@ -1952,7 +1952,7 @@ def _probe_stream_uncached(url, headers, timeout=15):
     if real:
         return {"ok": True, "streams": _dedupe_streams(real)}
     if err == "timeout":
-        return {"ok": False, "reason": "timeout", "error": "ffprobe agoto el tiempo"}
+        return {"ok": False, "reason": "timeout", "error": "ffprobe timed out"}
     # Some CDNs disguise video segments as images (.image/.png); let ffprobe read inside them.
     left = max(3, timeout - (time.monotonic() - started))
     disguised, _ = _ffprobe_streams(url, headers, left, allow_all=True)
@@ -1962,11 +1962,11 @@ def _probe_stream_uncached(url, headers, timeout=15):
     left = max(3, timeout - (time.monotonic() - started))
     media = playlist_has_media(url, headers, timeout=min(10, left))
     if media is False:
-        return {"ok": False, "reason": "no-media", "error": "el playlist solo contiene imagenes de publicidad"}
+        return {"ok": False, "reason": "no-media", "error": "the playlist only contains ad images"}
     if media is None:
         if err and re.search(r"(?:Server returned|HTTP error)[^\n]*(?:401|403|404|410)", err, re.I):
             return {"ok": False, "reason": "gone", "error": err}
-        return {"ok": False, "reason": "error", "error": err or "no se pudo verificar el stream"}
+        return {"ok": False, "reason": "error", "error": err or "could not verify the stream"}
     return {"ok": True, "streams": _dedupe_streams(real)}
 
 
@@ -2001,7 +2001,7 @@ def cmd_play(a):
     is_mux = False
     if os.path.exists(os.path.expanduser(target)):
         if subs and burn:
-            print("aviso: para archivos locales el subtitulo va como pista externa", file=sys.stderr)
+            print("warning: local files use subtitles as an external track", file=sys.stderr)
         url, mime = host_file(os.path.expanduser(target), tv, subs=subs)
         title = getattr(a, "title", None) or os.path.basename(target)
     elif re.match(r"^https?://", target) and getattr(a, "stream", False):
@@ -2024,11 +2024,11 @@ def cmd_play(a):
         else:
             url, mime = r["url"], r["mime"]
             if subs:
-                print("aviso: los subtitulos solo se aplican a streams que pasan por el relay", file=sys.stderr)
+                print("warning: subtitles only apply to streams passing through the relay", file=sys.stderr)
     else:
         sys.exit("not a file or a link: %s" % target)
     if subs and burn:
-        print("subtitulos: incrustados en el video")
+        print("subtitles: burned into the video")
     watch_cancel(tv["ip"], "replaced")
     if is_mux and not getattr(a, "no_watch", False):
         token = url.split("/m/", 1)[1].split("/", 1)[0] if "/m/" in url else ""
@@ -2594,11 +2594,11 @@ def main():
     add("status", cmd_status, flag("--json", action="store_true"))
     add("play", cmd_play, pos("target"), flag("--title"), flag("--header", action="append", default=[]),
         flag("--stream", action="store_true", help="the link is a raw media stream, do not run yt-dlp"),
-        flag("--subs", help="subtitulo .srt local o URL para la TV"),
-        flag("--subs-imdb", help="buscar subtitulos en español por IMDb ID"),
-        flag("--subs-external", action="store_true", help="enviar el SRT como pista externa en vez de incrustarlo"),
-        flag("--no-watch", action="store_true", help="no reconectar automaticamente si se corta"),
-        flag("--resume-on-stop", action="store_true", help="reconectar tambien tras un Stop limpio de la TV"))
+        flag("--subs", help="local .srt subtitle or URL for the TV"),
+        flag("--subs-imdb", help="find Spanish subtitles by IMDb ID"),
+        flag("--subs-external", action="store_true", help="send the SRT as an external track instead of burning it"),
+        flag("--no-watch", action="store_true", help="do not reconnect automatically if playback drops"),
+        flag("--resume-on-stop", action="store_true", help="reconnect even after a clean TV Stop"))
     add("probe", cmd_probe, pos("target"), flag("--header", action="append", default=[]),
         flag("--timeout", type=int, default=15))
     add("unwatch", cmd_unwatch)

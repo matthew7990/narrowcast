@@ -1,115 +1,119 @@
 <div align="center">
-  <img src="assets/cover.png" alt="Señal — del navegador a la pantalla grande" width="100%">
-  <h1>Señal</h1>
-  <p><strong>El camino más corto entre tu navegador y la pantalla grande.</strong></p>
+  <img src="assets/cover.png" alt="Narrowcast — browser video on the big screen" width="100%">
+  <h1>Narrowcast</h1>
+  <p><strong>The shortest local path from your browser to the big screen.</strong></p>
 </div>
 
-Señal es un relay local de video para TVs. Captura streams desde Chrome, archivos locales o URLs directas y los entrega a la TV por DLNA/UPnP. Si el HLS ya es compatible, lo retransmite como MPEG-TS sin abrir `ffmpeg`; si no, usa el fallback clásico.
+Narrowcast is a local-first video relay for TVs. It captures streams from Chrome, local files, or direct URLs and delivers them to a TV over DLNA/UPnP. Compatible HLS streams are relayed as packet-aligned MPEG-TS without starting `ffmpeg`; everything else falls back to the classic ffmpeg path.
 
-> El comando de esta primera versión sigue siendo `tvcast` para no romper instalaciones ni el puente nativo existente. **Señal** es el nombre del proyecto.
+The name is intentional: **narrowcasting** means sending media to a specific destination rather than broadcasting it to everyone. That is exactly what this project does — it takes a stream already playing in your browser and narrows it to your TV.
 
-## Cómo funciona
+> **Compatibility note:** the executable in this first public release is still called `tvcast`, as is the native-messaging endpoint. This avoids breaking existing installations. **Narrowcast** is the project and extension name.
+
+## How it works
 
 ```mermaid
 flowchart LR
-    A[Chrome / página de video] --> B[Extensión]
+    A[Chrome / video page] --> B[Narrowcast extension]
     B --> C[tvcast-host<br>Native Messaging]
     C --> D[tvcast CLI]
-    D --> E{¿HLS compatible?}
-    E -- sí --> F[Live HLS relay]
-    F --> G[TsRing<br>buffer compartido]
-    G --> H[Servidor local :8765]
+    D --> E{Compatible HLS?}
+    E -- yes --> F[Live HLS relay]
+    F --> G[TsRing<br>shared buffer]
+    G --> H[Local server :8765]
     E -- no --> I[ffmpeg fallback]
     I --> H
-    H --> J[TV DLNA/UPnP]
+    H --> J[TV<br>DLNA / UPnP]
 ```
 
-El fast path hace cuatro cosas distintas del camino tradicional:
+The fast path changes four parts of the usual casting pipeline:
 
-1. **Precalienta** el playlist mientras la TV todavía está negociando DLNA.
-2. **Comparte un relay** entre la TV y las reconexiones; no arranca un proceso por cliente.
-3. **Guarda MPEG-TS alineado por paquetes** en un ring buffer de 8 MiB.
-4. **Valida codecs directo del PMT**: H.264 + AAC pasan sin transcodificar; lo desconocido cae a `ffmpeg`.
+1. **Pre-warm the playlist** while the TV is still negotiating DLNA.
+2. **Share one relay** between the TV and later reconnections instead of starting a process per client.
+3. **Store packet-aligned MPEG-TS** in an 8 MiB ring buffer.
+4. **Validate codecs directly from the PMT**: H.264 + AAC can pass through without transcoding; unknown or incompatible inputs use `ffmpeg`.
 
-El resultado no es “magia”: una descarga fría sigue limitada por la red del CDN. Lo que se elimina es trabajo serial local y reinicios innecesarios.
+This is not magic. A cold stream is still bounded by CDN redirects, HTTPS round trips, playlist fetches, and live-segment availability. Narrowcast removes serial local work and unnecessary process restarts around that network floor.
 
-## Datos medidos
+## Measured performance
 
-Medido en una Samsung AU7 55 real, stream HLS en vivo, Ubuntu/Linux. Los números no son una promesa universal; son el resultado de los artefactos de benchmark incluidos durante el desarrollo.
+Measured on a real Samsung AU7 55 with a live HLS stream. These are reproducible development measurements, not a universal promise; CDNs and home networks vary.
 
-| Superficie | Antes | Después | Lectura honesta |
+| Surface | Before | After | Honest interpretation |
 |---|---:|---:|---|
-| Primer byte del relay, frío | **6.007 s** mediana | **2.883 s** mediana | **2.08×**; queda limitada por HTTPS/CDN |
-| Reconexión caliente al ring buffer | dependía de reinicio/ffmpeg | **1–2 ms** típica | bytes ya están locales; no es arranque frío |
-| Probe HLS de la extensión, frío | **7.268 s** | **2.721 s** | **2.67×**, sin `ffprobe` en el camino rápido |
-| Probe cacheado | **7.268 s** | **0.118 s** | **61.8×**; incluye proceso Python/native host |
-| Botón “Enviar” habilitado | **7269 ms** | **~2 ms** | la verificación quedó en segundo plano |
-| Reconexión real hasta `PLAYING` | — | **7.79 s** total | incluye DLNA + buffering interno de la TV |
-| `ffmpeg` en fast path | 1 por conexión | **0 procesos** | solo se usa fallback cuando corresponde |
+| Relay time to first byte, cold | **6.007 s** median | **2.883 s** median | **2.08× faster**; still bounded by CDN/network latency |
+| Warm reconnect to the ring buffer | restart/ffmpeg-dependent | **1–2 ms** typical | bytes are already local; this is not cold-start performance |
+| Extension HLS probe, cold | **7.268 s** | **2.721 s** | **2.67× faster**, without `ffprobe` in the fast path |
+| Cached probe | **7.268 s** | **0.118 s** | **61.8× faster**; includes Python/native-host overhead |
+| Send button enabled | **7269 ms** | **~2 ms** | verification moved out of the UI critical path |
+| Real TV reconnect to `PLAYING` | — | **7.79 s** total | includes DLNA negotiation and the TV's own buffering |
+| `ffmpeg` in fast path | 1 process per connection | **0 processes** | fallback remains available when needed |
 
-### Qué mejora y qué no
+### What improves — and what cannot
 
-- **Sí mejora:** reconexiones, probes repetidos, arranque del relay, uso de CPU/procesos, tiempo hasta que la UI permite enviar.
-- **No puede mejorar infinitamente:** el primer viaje al CDN, redirects HTTPS y espera del segmento vivo.
-- **Fallback conservado:** subtítulos quemados, audio separado, resume/seek, HLS cifrado/fMP4/byte-range y codecs desconocidos siguen usando ffmpeg.
+- **Improves:** reconnects, repeated probes, relay startup, process overhead, CPU use, and time until the extension UI becomes usable.
+- **Cannot improve indefinitely:** the first remote CDN request, redirects, live playlist timing, and the TV's internal buffer.
+- **Fallback preserved:** burned subtitles, separate audio, seek/resume, encrypted HLS, fMP4, byte-range playlists, discontinuities, and unknown codecs can still use ffmpeg.
 
-## Funciones
+## Features
 
-- Detección de HLS/DASH/video por pestaña en Chrome/Chromium.
-- Priorización visual de **HD/FHD/UHD** cuando el master playlist expone `RESOLUTION`.
-- Nombre contextual real de la pestaña/player en vez de inventar títulos desde URLs.
-- Verificación de streams en segundo plano; la UI no queda bloqueada.
-- Reconexión de streams vivos con watchdog.
-- Resume para VOD, sin reanudar lives desde posiciones inválidas.
-- Control de pause/resume/stop/volumen/mute.
-- Soporte para subtítulos externos o quemados cuando corresponde.
-- Sin dependencias Python externas: stdlib.
+- Detects HLS, DASH, progressive video, and audio in Chrome/Chromium tabs.
+- Ranks **HD/FHD/UHD** streams when the master playlist declares `RESOLUTION`.
+- Uses the real tab/player title instead of inventing names from URLs.
+- Verifies streams in the background; the popup does not block on probing.
+- Live-stream watchdog and automatic reconnect.
+- VOD resume support without incorrectly resuming live streams.
+- Pause/resume/stop/volume/mute controls.
+- External or burned subtitles where appropriate.
+- Local-first design using only the Python standard library.
 
-## Requisitos
+## Requirements
 
 - Linux
-- Python 3.10+ recomendado
-- `ffmpeg` para fallback/transcoding
-- `yt-dlp` para URLs de páginas compatibles
-- Chrome o Chromium
-- TV DLNA/UPnP; remote control pensado para Samsung Tizen
+- Python 3.10+ recommended
+- `ffmpeg` for fallback/transcoding
+- `yt-dlp` for supported page URLs
+- Chrome or Chromium
+- A DLNA/UPnP TV; remote control is primarily tested against Samsung Tizen
 
-## Instalación
+## Install
 
 ```bash
-git clone https://github.com/matthew7990/senal.git
-cd senal
+git clone https://github.com/matthew7990/narrowcast.git
+cd narrowcast
 ./install.sh
 ```
 
-Cargar la extensión:
+Load the extension:
 
-1. Abrí `chrome://extensions`.
-2. Activá **Modo desarrollador**.
-3. Elegí **Cargar extensión sin empaquetar**.
-4. Seleccioná `~/.local/share/tvcast/chrome-extension`.
+1. Open `chrome://extensions`.
+2. Enable **Developer mode**.
+3. Choose **Load unpacked**.
+4. Select `~/.local/share/tvcast/chrome-extension`.
 
-## Uso
+The install path is intentionally unchanged in this release so existing native-messaging registration continues to work.
+
+## Usage
 
 ```bash
-# Buscar TVs
+# Discover TVs
 tvcast scan
 
-# Estado
+# Current TV state
 tvcast status
 
-# Archivo local
-tvcast play ~/Videos/pelicula.mp4
+# Local file
+tvcast play ~/Videos/movie.mp4
 
-# Página compatible vía yt-dlp
+# Supported page through yt-dlp
 tvcast play 'https://example.com/video'
 
-# Stream directo con headers del navegador
+# Direct browser stream with headers
 tvcast play 'https://cdn.example/live.m3u8' --stream \
   --header 'Referer: https://player.example/' \
-  --title 'Mi stream'
+  --title 'My stream'
 
-# Controles
+# Controls
 tvcast pause
 tvcast resume
 tvcast stop
@@ -117,27 +121,27 @@ tvcast volume +5
 tvcast mute
 ```
 
-## Estructura
+## Project layout
 
 ```text
 bin/
-  tvcast              CLI, servidor local, relay HLS y controles
-  tvcast-host         puente Native Messaging para Chrome
-chrome-extension/     extensión Manifest V3
-native-messaging/     manifiesto del puente nativo
-assets/               carátula y recursos visuales
-tests/                regresiones y end-to-end local
+  tvcast              CLI, local server, HLS relay, and TV controls
+  tvcast-host         Native Messaging bridge for Chrome
+chrome-extension/     Manifest V3 extension
+native-messaging/     Native host manifest
+assets/               Cover and visual assets
+tests/                Regression and local end-to-end tests
 ```
 
-## Seguridad y privacidad
+## Security and privacy
 
-- El relay corre localmente.
-- Las cookies/headers solo se usan para pedir media al CDN correspondiente.
-- El estado local (`media.json`, logs, probes) no forma parte del repo.
-- No publiques `media.json`: puede contener URLs tokenizadas.
-- El puente nativo acepta acciones cerradas y solo URLs `http(s)`.
+- The relay runs locally on your machine.
+- Cookies and headers are used only to request media from the corresponding CDN.
+- Local state (`media.json`, logs, probe cache) is excluded from the repository.
+- Do not publish `media.json`; it can contain tokenized stream URLs.
+- The native host accepts a closed set of actions and only `http(s)` media URLs.
 
-## Desarrollo
+## Development
 
 ```bash
 python3 -m py_compile bin/tvcast bin/tvcast-host
@@ -146,12 +150,12 @@ node --check chrome-extension/popup.js
 python3 tests/test_regressions.py
 ```
 
-End-to-end local del relay HLS; requiere `ffmpeg`:
+Local end-to-end HLS relay test; requires `ffmpeg`:
 
 ```bash
 python3 tests/test_hls_e2e.py
 ```
 
-## Licencia
+## License
 
-MIT. Ver [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

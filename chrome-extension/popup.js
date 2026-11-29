@@ -14,7 +14,7 @@ function native(msg) {
   return new Promise((resolve) => {
     chrome.runtime.sendNativeMessage(HOST, msg, (resp) => {
       if (chrome.runtime.lastError) resolve({ ok: false, message: chrome.runtime.lastError.message });
-      else resolve(resp || { ok: false, message: "Sin respuesta del puente local" });
+      else resolve(resp || { ok: false, message: "No response from the local bridge" });
     });
   });
 }
@@ -38,7 +38,7 @@ function probeStorageKey(url) {
 
 async function refreshTvs() {
   const r = await native({ action: "status" });
-  if (!r.ok) { say("No pude hablar con el servicio de TVs: " + r.message, true); return; }
+  if (!r.ok) { say("Could not reach the TV service: " + r.message, true); return; }
   tvs = r.tvs;
   if (!sel && tvs.length) {
     const stored = (await chrome.storage.local.get("tv")).tv;
@@ -52,7 +52,7 @@ function renderTvs() {
   box.textContent = "";
   for (const t of tvs) {
     const b = document.createElement("button");
-    b.textContent = t.display + (t.online ? "" : " (apagada)");
+    b.textContent = t.display + (t.online ? "" : " (off)");
     if (t.ip === sel) b.className = "on";
     b.onclick = async () => { sel = t.ip; await chrome.storage.local.set({ tv: sel }); renderTvs(); };
     box.appendChild(b);
@@ -60,8 +60,8 @@ function renderTvs() {
   const cur = tvs.find((t) => t.ip === sel);
   $("now").hidden = !(cur && cur.online && cur.state !== "IDLE");
   if (cur) {
-    $("nowTitle").textContent = cur.title || "Reproduciendo";
-    $("nowSub").textContent = ({ PLAYING: "Reproduciendo", PAUSED: "En pausa", LOADING: "Cargando…" })[cur.state] + (cur.volume >= 0 ? " · volumen " + cur.volume : "");
+    $("nowTitle").textContent = cur.title || "Playing";
+    $("nowSub").textContent = ({ PLAYING: "Playing", PAUSED: "Paused", LOADING: "Loading…" })[cur.state] + (cur.volume >= 0 ? " · volume " + cur.volume : "");
   }
 }
 
@@ -114,7 +114,7 @@ function fmtStreams(streams) {
   const v = list.find((s) => s.codec_type === "video");
   if (v) return [v.codec_name, v.width && v.height ? `${v.width}x${v.height}` : ""].filter(Boolean).join(" ");
   const a = list.find((s) => s.codec_type === "audio");
-  return a ? `audio ${a.codec_name || ""}`.trim() : "verificado";
+  return a ? `audio ${a.codec_name || ""}`.trim() : "verified";
 }
 
 async function probeStream(e) {
@@ -159,12 +159,12 @@ async function verifyStream(e, btn, status, li) {
     btn.disabled = true;
     li.classList.add("bad");
     status.className = "probe bad";
-    status.textContent = "sin video · solo publicidad";
-    status.title = r.error || "Este playlist no contiene audio ni video";
+    status.textContent = "no video · ad only";
+    status.title = r.error || "This playlist does not contain audio or video";
   } else {
     btn.disabled = false;
     status.className = "probe warn";
-    status.textContent = "sin verificar";
+    status.textContent = "unverified";
     status.title = r.error || r.message || "";
   }
 }
@@ -183,13 +183,13 @@ async function renderStreams() {
     const name = document.createElement("div"); name.className = "name"; name.textContent = streamDisplayName(e);
     const host = document.createElement("div"); host.className = "host"; host.textContent = e.host || "";
     info.append(name, host);
-    const btn = document.createElement("button"); btn.textContent = "Enviar";
+    const btn = document.createElement("button"); btn.textContent = "Send";
     btn.onclick = () => send(e.page ? { url: e.url, title: tab.title || e.file } : { url: e.url, stream: true, headers: e.headers, title: tab.title || e.file }, btn);
     let status = null;
     if (!e.page && (e.kind === "HLS" || e.kind === "DASH")) {
       status = document.createElement("div");
       status.className = "probe";
-      status.textContent = "verificando en segundo plano…";
+      status.textContent = "verifying in background…";
       info.append(status);
     }
     li.append(tag, info, btn);
@@ -200,10 +200,10 @@ async function renderStreams() {
 
 async function send(payload, btn) {
   const cur = tvs.find((t) => t.ip === sel);
-  if (cur && !cur.online) { say("Esa TV está apagada. Prendela desde el menú de la barra y probá de nuevo.", true); return; }
+  if (cur && !cur.online) { say("That TV is off. Turn it on and try again.", true); return; }
   const cached = payload.url ? probeCache.get(payload.url) : null;
   if (cached && cached.ok === false && cached.reason === "no-media") {
-    say("Ese stream no tiene video: es solo publicidad. Elegí otra entrada de la lista.", true);
+    say("That stream has no video: it is ad-only. Choose another entry from the list.", true);
     return;
   }
   const imdbKey = "imdb:" + tab.id;
@@ -214,11 +214,11 @@ async function send(payload, btn) {
     msg.imdb = imdb;
   }
   const old = btn.textContent;
-  btn.disabled = true; btn.textContent = "Enviando…";
+  btn.disabled = true; btn.textContent = "Sending…";
   say("");
   const r = await native(msg);
   btn.disabled = false; btn.textContent = old;
-  say(r.ok ? "Enviado a la TV." : "No se pudo enviar: " + r.message, !r.ok);
+  say(r.ok ? "Sent to the TV." : "Could not send: " + r.message, !r.ok);
   refreshTvs();
 }
 
@@ -240,7 +240,7 @@ $("autoResume").onchange = async () => {
     if (!r.ok) say(r.message, true);
   }
 };
-$("rescan").onclick = async () => { say("Buscando TVs…"); const r = await native({ action: "scan" }); say(r.message || "", !r.ok); refreshTvs(); };
+$("rescan").onclick = async () => { say("Scanning for TVs…"); const r = await native({ action: "scan" }); say(r.message || "", !r.ok); refreshTvs(); };
 
 (async () => {
   const forced = new URLSearchParams(location.search).get("tab"); // used by tests
