@@ -21,6 +21,12 @@ Samsung remote API. Only the Python standard library is used.
   tvcast open <url>                open a URL in the TV browser
   tvcast mirror                    mirror the Wayland screen
   tvcast webcam                    stream the webcam
+  tvcast slideshow <images|dir>    play images as a video slideshow
+  tvcast present <pdf|doc>         show a document as a slideshow
+  tvcast radio <url>               stream internet radio as MP3
+  tvcast playlist <file.m3u>       play an audio playlist
+  tvcast channels <file.m3u>       list or play IPTV channels
+  tvcast dashboard <html|dir>      serve and open a local HTML dashboard
   tvcast name <tv> <alias>        give a TV a friendly name (two identical models)
   tvcast pick [--tv N]            choose a file in a dialog and send it
   tvcast clip [--tv N]            send whatever is on the clipboard (link, path or image)
@@ -996,7 +1002,7 @@ _RELAYS_LOCK = threading.Lock()
 def fast_hls_candidate(mux, burn=False, offset=0):
     if os.environ.get("TVCAST_NO_FAST_HLS"):
         return False
-    if burn or mux.get("audio") or offset >= 2:
+    if mux.get("process_cmd") or burn or mux.get("audio") or offset >= 2:
         return False
     video = (mux.get("video") or "").lower()
     if not video.startswith(("http://", "https://")):
@@ -1092,7 +1098,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _mux_headers(self, e):
         self.send_response(200)
-        self.send_header("Content-Type", "video/mpeg")
+        self.send_header("Content-Type", e.get("mime") or "video/mpeg")
         self.send_header("Accept-Ranges", "none")
         self.send_header("transferMode.dlna.org", "Streaming")
         self.send_header("contentFeatures.dlna.org", "DLNA.ORG_OP=00;DLNA.ORG_CI=0")
@@ -1355,6 +1361,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _serve_dashboard(self, head=False):
+        path = urllib.parse.urlparse(self.path).path
+        if not path.startswith("/dashboard"):
+            return False
+        rel = urllib.parse.unquote(path[len("/dashboard"):]).lstrip("/") or "index.html"
+        root = os.path.abspath(os.path.join(STATE, "dashboard"))
+        full = os.path.abspath(os.path.join(root, rel))
+        if full != root and not full.startswith(root + os.sep):
+            self.send_error(403)
+            return True
+        if os.path.isdir(full):
+            full = os.path.join(full, "index.html")
+        if not os.path.isfile(full):
+            self.send_error(404)
+            return True
+        mime = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        try:
+            data = b"" if head else open(full, "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(os.path.getsize(full)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if data:
+                self.wfile.write(data)
+        except (OSError, BrokenPipeError):
+            pass
+        return True
+
     def do_GET(self):
         m = re.match(r"^/prewarm/([0-9a-f]+)$", urllib.parse.urlparse(self.path).path)
         if m:
@@ -1366,11 +1401,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_response(404)
             self.end_headers()
             return
+        if self._serve_dashboard(False):
+            return
         if self._serve_subs(False):
             return
         self._send(False)
 
     def do_HEAD(self):
+        if self._serve_dashboard(True):
+            return
         if self._serve_subs(True):
             return
         self._send(True)
@@ -1704,12 +1743,12 @@ def host_file(path, tv, subs=None):
     return "http://%s:%d/m/%s/%s" % (local, SERVER_PORT, token, name), mime
 
 
-def host_mux(tv, mux, title, subs=None, burn=False):
+def host_mux(tv, mux, title, subs=None, burn=False, mime="video/mpeg", ext="ts"):
     ensure_server()
     token = secrets.token_hex(10)
     local = local_ip_for(tv["ip"])
-    stream_url = "http://%s:%d/m/%s/stream.ts" % (local, SERVER_PORT, token)
-    entry = {"mux": mux, "mime": "video/mpeg", "title": title, "created": time.time(),
+    stream_url = "http://%s:%d/m/%s/stream.%s" % (local, SERVER_PORT, token, ext)
+    entry = {"mux": mux, "mime": mime, "title": title, "created": time.time(),
              "tv_ip": tv["ip"], "stream_url": stream_url, "live": False}
     if subs:
         entry["subs_path"] = os.path.abspath(subs)
@@ -2363,8 +2402,8 @@ def capture_env():
     return {k: os.environ[k] for k in keys if os.environ.get(k)}
 
 
-def play_process_mux(tv, mux, title):
-    url, mime = host_mux(tv, mux, title)
+def play_process_mux(tv, mux, title, mime="video/mpeg", ext="ts"):
+    url = host_mux(tv, mux, title, mime=mime, ext=ext)
     watch_cancel(tv["ip"], "replaced")
     token = url.split("/m/", 1)[1].split("/", 1)[0] if "/m/" in url else ""
     watch_publish(tv, token, url, title, mime, live=True)
@@ -2396,6 +2435,259 @@ def monitor_audio_source():
     return ""
 
 
+def parse_size(value):
+    if not re.fullmatch(r"\d{2,5}x\d{2,5}", value):
+        sys.exit("size must look like 1280x720")
+    return value
+
+
+def collect_image_files(paths, recursive=False):
+    exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif")
+    files = []
+    for raw in paths:
+        path = os.path.abspath(os.path.expanduser(raw))
+        if os.path.isdir(path):
+            walker = os.walk(path) if recursive else [(path, [], os.listdir(path))]
+            for root, _, names in walker:
+                for name in names:
+                    if name.lower().endswith(exts):
+                        files.append(os.path.join(root, name))
+        elif os.path.isfile(path) and path.lower().endswith(exts):
+            files.append(path)
+    files = sorted(dict.fromkeys(files), key=lambda x: x.lower())
+    if not files:
+        sys.exit("no images found")
+    return files
+
+
+def slideshow_key(files, seconds, size):
+    h = hashlib.sha1()
+    for path in files:
+        try:
+            st = os.stat(path)
+            h.update(("%s:%s:" % (path, int(st.st_mtime))).encode())
+        except OSError:
+            pass
+    h.update(("%s:%s" % (seconds, size)).encode())
+    return h.hexdigest()[:16]
+
+
+def prepare_slideshow(files, seconds, size, shuffle=False):
+    if seconds < 1 or seconds > 3600:
+        sys.exit("seconds must be between 1 and 3600")
+    if shuffle:
+        random.shuffle(files)
+    key = slideshow_key(files, seconds, size)
+    out_dir = os.path.join(STATE, "slideshows", key)
+    os.makedirs(out_dir, exist_ok=True)
+    images = []
+    for i, src in enumerate(files):
+        out = os.path.join(out_dir, "%04d.jpg" % i)
+        if not os.path.isfile(out):
+            r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-frames:v", "1",
+                                "-q:v", "3", out], capture_output=True, text=True, timeout=30)
+            if r.returncode != 0 or not os.path.isfile(out):
+                print("warning: skipping unreadable image %s" % src, file=sys.stderr)
+                continue
+        images.append(out)
+    if not images:
+        sys.exit("no readable images found")
+    concat = os.path.join(out_dir, "slides.ffconcat")
+    with open(concat, "w") as f:
+        f.write("ffconcat version 1.0\n")
+        for path in images:
+            f.write("file '%s'\nduration %s\n" % (path.replace("'", "'\\''"), seconds))
+        f.write("file '%s'\n" % images[-1].replace("'", "'\\''"))
+    return concat, len(images)
+
+
+def slideshow_command(concat, seconds, size, fps):
+    parse_size(size)
+    fps = valid_fps(fps)
+    width, height = size.split("x", 1)
+    vf = ("scale=%s:%s:force_original_aspect_ratio=decrease,"
+          "pad=%s:%s:(ow-iw)/2:(oh-ih)/2:black,setsar=1") % (width, height, width, height)
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1",
+            "-f", "concat", "-safe", "0", "-i", concat, "-vf", vf, "-r", str(fps),
+            "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+            "-pix_fmt", "yuv420p", "-an", "-muxdelay", "0", "-f", "mpegts", "pipe:1"]
+
+
+def play_slideshow(a, files, title):
+    concat, count = prepare_slideshow(files, a.seconds, a.size, shuffle=getattr(a, "shuffle", False))
+    cmd = slideshow_command(concat, a.seconds, a.size, a.fps)
+    mux = {"video": "capture://slideshow", "audio": None, "headers": {},
+           "process_cmd": cmd, "env": capture_env()}
+    for tv in targets(a):
+        play_process_mux(tv, mux, "%s (%d images)" % (title, count))
+
+
+def ffmpeg_headers_args(headers):
+    if not headers:
+        return []
+    text = "".join("%s: %s\r\n" % (k, v) for k, v in headers.items())
+    return ["-headers", text]
+
+
+def header_args(pairs):
+    headers = {}
+    for raw in pairs or []:
+        key, _, value = raw.partition(":")
+        if key.strip() and value.strip():
+            headers[key.strip()] = value.strip()
+    return headers
+
+
+def cmd_radio(a):
+    if not re.match(r"^https?://", a.url):
+        sys.exit("radio URL must start with http:// or https://")
+    headers = header_args(a.header)
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+           "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+    cmd += ffmpeg_headers_args(headers)
+    cmd += ["-i", a.url, "-vn", "-map", "0:a:0?", "-c:a", "libmp3lame", "-b:a", str(a.bitrate) + "k",
+            "-f", "mp3", "pipe:1"]
+    mux = {"video": a.url, "audio": None, "headers": headers,
+           "process_cmd": cmd, "env": capture_env()}
+    title = a.title or a.url
+    for tv in targets(a):
+        play_process_mux(tv, mux, title, mime="audio/mpeg", ext="mp3")
+
+
+def read_m3u(source):
+    if re.match(r"^https?://", source):
+        with urllib.request.urlopen(source, timeout=20) as r:
+            text = r.read().decode("utf-8", errors="replace")
+        base = source
+    else:
+        path = os.path.abspath(os.path.expanduser(source))
+        if not os.path.isfile(path):
+            sys.exit("playlist not found: %s" % source)
+        text = open(path, encoding="utf-8", errors="replace").read()
+        base = path
+    entries = []
+    name = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF"):
+            name = line.rsplit(",", 1)[-1].strip() or name
+            continue
+        if line.startswith("#"):
+            continue
+        if re.match(r"^https?://", line):
+            url = line
+        elif re.match(r"^https?://", base):
+            url = urllib.parse.urljoin(base, line)
+        elif os.path.isabs(line):
+            url = line
+        else:
+            url = os.path.join(os.path.dirname(base), line)
+        entries.append({"name": name or os.path.basename(urllib.parse.urlparse(line).path) or line, "url": line if re.match(r"^https?://", line) else url})
+        name = ""
+    return entries
+
+
+def playlist_concat_file(entries, repeat=True):
+    key = hashlib.sha1((json.dumps(entries, sort_keys=True) + str(repeat)).encode()).hexdigest()[:16]
+    out_dir = os.path.join(STATE, "playlists")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, key + ".ffconcat")
+    with open(out, "w") as f:
+        f.write("ffconcat version 1.0\n")
+        for e in entries:
+            value = e["url"].replace("'", "'\\''")
+            f.write("file '%s'\n" % value)
+    return out
+
+
+def cmd_playlist(a):
+    entries = read_m3u(a.playlist)
+    if not entries:
+        sys.exit("playlist has no entries")
+    concat = playlist_concat_file(entries, repeat=not a.once)
+    loops = "0" if a.once else "-1"
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-re", "-stream_loop", loops,
+           "-f", "concat", "-safe", "0", "-i", concat,
+           "-vn", "-map", "0:a:0?", "-c:a", "libmp3lame", "-b:a", str(a.bitrate) + "k",
+           "-f", "mp3", "pipe:1"]
+    mux = {"video": "capture://playlist", "audio": None, "headers": {},
+           "process_cmd": cmd, "env": capture_env()}
+    title = a.title or os.path.basename(a.playlist)
+    for tv in targets(a):
+        play_process_mux(tv, mux, "%s (%d tracks)" % (title, len(entries)), mime="audio/mpeg", ext="mp3")
+
+
+def cmd_channels(a):
+    entries = read_m3u(a.playlist)
+    if not entries:
+        sys.exit("channel list has no entries")
+    if a.play is None:
+        width = len(str(len(entries)))
+        for i, e in enumerate(entries[:a.limit], 1):
+            print(("%" + str(width) + "d  %s") % (i, e["name"]))
+        if len(entries) > a.limit:
+            print("... %d more; use --limit or --play" % (len(entries) - a.limit))
+        return
+    if not 1 <= a.play <= len(entries):
+        sys.exit("channel number must be between 1 and %d" % len(entries))
+    channel = entries[a.play - 1]
+    mux = {"video": channel["url"], "audio": None, "headers": {}}
+    for tv in targets(a):
+        play_process_mux(tv, mux, channel["name"])
+
+
+def cmd_slideshow(a):
+    files = collect_image_files(a.paths, recursive=a.recursive)
+    title = a.title or "Slideshow"
+    play_slideshow(a, files, title)
+
+
+def document_images(path):
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        sys.exit("document not found: %s" % path)
+    key = hashlib.sha1((path + str(os.path.getmtime(path))).encode()).hexdigest()[:16]
+    out_dir = os.path.join(STATE, "documents", key)
+    os.makedirs(out_dir, exist_ok=True)
+    lower = path.lower()
+    pdf = path
+    if not lower.endswith(".pdf"):
+        exe = shutil.which("libreoffice")
+        if not exe:
+            sys.exit("libreoffice is required to convert this document")
+        existing = os.path.join(out_dir, "document.pdf")
+        if not os.path.isfile(existing):
+            r = subprocess.run([exe, "--headless", "--convert-to", "pdf", "--outdir", out_dir, path],
+                               capture_output=True, text=True, timeout=180)
+            made = os.path.join(out_dir, os.path.splitext(os.path.basename(path))[0] + ".pdf")
+            if r.returncode != 0 or not os.path.isfile(made):
+                raise RuntimeError("could not convert document: %s" % (r.stderr.strip() or r.stdout.strip()))
+            os.replace(made, existing)
+        pdf = existing
+    images = sorted(glob.glob(os.path.join(out_dir, "page-*.jpg")))
+    if not images:
+        exe = shutil.which("pdftoppm")
+        if not exe:
+            sys.exit("pdftoppm is required to convert PDF pages")
+        r = subprocess.run([exe, "-jpeg", "-r", "120", pdf, os.path.join(out_dir, "page")],
+                           capture_output=True, text=True, timeout=180)
+        images = sorted(glob.glob(os.path.join(out_dir, "page-*.jpg")))
+        if r.returncode != 0 or not images:
+            raise RuntimeError("could not render document pages: %s" % r.stderr.strip())
+    return images
+
+
+def cmd_present(a):
+    title = a.title or os.path.basename(a.document)
+    try:
+        images = document_images(a.document)
+    except RuntimeError as e:
+        sys.exit(str(e))
+    play_slideshow(a, images, title)
+
+
 def cmd_mirror(a):
     exe = shutil.which("wf-recorder")
     if not exe:
@@ -2425,8 +2717,7 @@ def cmd_webcam(a):
         sys.exit("ffmpeg is required for webcam streaming")
     if not os.path.exists(a.device):
         sys.exit("webcam device not found: %s" % a.device)
-    if not re.fullmatch(r"\d{2,5}x\d{2,5}", a.size):
-        sys.exit("size must look like 1280x720")
+    parse_size(a.size)
     fps = valid_fps(a.fps)
     cmd = [exe, "-hide_banner", "-loglevel", "error", "-f", "v4l2",
            "-framerate", str(fps), "-video_size", a.size, "-i", a.device,
@@ -2437,6 +2728,43 @@ def cmd_webcam(a):
            "process_cmd": cmd, "env": capture_env()}
     for tv in targets(a):
         play_process_mux(tv, mux, title)
+
+
+def prepare_dashboard(source):
+    src = os.path.abspath(os.path.expanduser(source))
+    if not os.path.exists(src):
+        sys.exit("dashboard file or directory not found: %s" % source)
+    root = os.path.join(STATE, "dashboard")
+    tmp = root + ".new"
+    if os.path.isdir(tmp):
+        shutil.rmtree(tmp)
+    elif os.path.exists(tmp):
+        os.unlink(tmp)
+    os.makedirs(tmp, exist_ok=True)
+    if os.path.isdir(src):
+        shutil.copytree(src, tmp, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, os.path.join(tmp, "index.html"))
+    index = os.path.join(tmp, "index.html")
+    if not os.path.isfile(index):
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit("dashboard directory must contain index.html")
+    if os.path.isdir(root):
+        shutil.rmtree(root)
+    elif os.path.exists(root):
+        os.unlink(root)
+    os.replace(tmp, root)
+    return index
+
+
+def cmd_dashboard(a):
+    ensure_server()
+    prepare_dashboard(a.source)
+    for tv in targets(a):
+        url = "http://%s:%d/dashboard/index.html" % (local_ip_for(tv["ip"]), SERVER_PORT)
+        launch_app(tv, "org.tizen.browser", url)
+        remember(tv)
+        print("Opened dashboard on %s" % tv["name"])
 
 
 def cmd_open(a):
@@ -2796,6 +3124,18 @@ def main():
         flag("--fps", type=int, default=15), flag("--audio", action="store_true"))
     add("webcam", cmd_webcam, flag("--device", default="/dev/video0"), flag("--size", default="1280x720"),
         flag("--fps", type=int, default=15), flag("--title"))
+    add("slideshow", cmd_slideshow, pos("paths", nargs="+"), flag("--seconds", type=int, default=6),
+        flag("--size", default="1280x720"), flag("--fps", type=int, default=15), flag("--title"),
+        flag("--shuffle", action="store_true"), flag("--recursive", action="store_true"))
+    add("present", cmd_present, pos("document"), flag("--seconds", type=int, default=8),
+        flag("--size", default="1280x720"), flag("--fps", type=int, default=15), flag("--title"))
+    add("radio", cmd_radio, pos("url"), flag("--bitrate", type=int, default=192),
+        flag("--header", action="append"), flag("--title"))
+    add("playlist", cmd_playlist, pos("playlist"), flag("--bitrate", type=int, default=192),
+        flag("--once", action="store_true"), flag("--title"))
+    add("channels", cmd_channels, pos("playlist"), flag("--play", type=int),
+        flag("--limit", type=int, default=100))
+    add("dashboard", cmd_dashboard, pos("source"))
     add("name", cmd_name, pos("target"), pos("alias"))
     add("pick", cmd_pick)
     add("clip", cmd_clip)

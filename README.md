@@ -178,6 +178,23 @@ tvcast mirror --fps 15 --audio
 
 # Stream the webcam
 tvcast webcam --device /dev/video0 --size 1280x720 --fps 15
+
+# Play a photo slideshow
+tvcast slideshow ~/Pictures/vacation --seconds 6 --recursive
+
+# Render a PDF or office document on the TV
+tvcast present slides.pdf
+
+# Stream internet radio or a local M3U audio playlist
+tvcast radio 'https://example.com/radio-stream'
+tvcast playlist music.m3u
+
+# List or play channels from an IPTV M3U file
+tvcast channels channels.m3u
+tvcast channels channels.m3u --play 12
+
+# Serve and open a local HTML dashboard
+tvcast dashboard ./my-dashboard
 ```
 
 ## Project layout
@@ -215,6 +232,8 @@ Local end-to-end HLS relay test; requires `ffmpeg`:
 ```bash
 python3 tests/test_hls_e2e.py
 python3 tests/test_process_e2e.py
+python3 tests/test_media_generation.py
+python3 tests/test_dashboard_e2e.py
 ```
 
 ## License
