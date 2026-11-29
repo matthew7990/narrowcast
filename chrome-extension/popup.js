@@ -99,14 +99,81 @@ function sortStreamsByQuality() {
   }).forEach((li) => ul.appendChild(li));
 }
 
-function streamDisplayName(e) {
-  const pageTitle = (tab && tab.title || "").trim();
-  if (e.page) return pageTitle || e.file || e.url;
-  if (/^(index|master|playlist|manifest|live|stream)\.(m3u8|mpd)$/i.test(e.file || "")) {
-    return pageTitle || e.host || e.file;
+function pageHost() {
+  try { return new URL(tab && tab.url || "").hostname; } catch (e) { return ""; }
+}
+
+async function readPageMetadata() {
+  if (!tab || !/^https?:/.test(tab.url || "") || !chrome.scripting) return {};
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const meta = (sel) => {
+          const el = document.querySelector(sel);
+          return el && (el.content || el.getAttribute("content")) || "";
+        };
+        const text = (sel) => {
+          const el = document.querySelector(sel);
+          return el && (el.innerText || el.textContent || "").trim() || "";
+        };
+        const walk = (value, found) => {
+          if (!value || found.length >= 4) return;
+          if (Array.isArray(value)) {
+            value.forEach((x) => walk(x, found));
+            return;
+          }
+          if (typeof value !== "object") return;
+          const type = Array.isArray(value["@type"]) ? value["@type"].join(" ") : String(value["@type"] || "");
+          if (/^(Movie|VideoObject|TVEpisode|TVSeries|Episode)$/i.test(type) && typeof value.name === "string") found.push(value.name);
+          Object.values(value).forEach((x) => walk(x, found));
+        };
+        const names = [];
+        for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+          try { walk(JSON.parse(script.textContent || ""), names); } catch (e) {}
+        }
+        const video = document.querySelector("video");
+        return {
+          documentTitle: document.title || "",
+          ogTitle: meta('meta[property="og:title"]'),
+          twitterTitle: meta('meta[name="twitter:title"]'),
+          jsonLdTitle: names[0] || "",
+          videoTitle: video && (video.getAttribute("title") || video.getAttribute("aria-label") || "") || "",
+          h1: text("h1"),
+        };
+      },
+    });
+    return results && results[0] && results[0].result || {};
+  } catch (e) {
+    return {};
   }
-  if ((e.kind === "HLS" || e.kind === "DASH") && pageTitle) return pageTitle;
-  return e.file || pageTitle || e.host || "Stream detectado";
+}
+
+let pageMeta = {};
+
+function currentPageTitle() {
+  const meta = { ...pageMeta, pageHost: pageHost() };
+  if (!meta.documentTitle && tab && tab.title) meta.documentTitle = tab.title;
+  return NarrowcastTitle.chooseTitle(meta, (tab && tab.title) || tab.url).title;
+}
+
+function streamTitleInfo(e) {
+  const generic = /^(index|master|playlist|manifest|live|stream)\.(m3u8|mpd)$/i.test(e.file || "");
+  const fallback = e.page || (e.kind === "HLS" || e.kind === "DASH") || generic
+    ? (tab && tab.title) || e.file || e.host || "Detected stream"
+    : e.file || (tab && tab.title) || e.host || "Detected stream";
+  const meta = { ...pageMeta, pageHost: pageHost() };
+  if (!meta.documentTitle && tab && tab.title) meta.documentTitle = tab.title;
+  return NarrowcastTitle.chooseTitle(meta, fallback);
+}
+
+function streamDetail(e, title) {
+  const parts = [];
+  if (e.host) parts.push(e.host);
+  const file = (e.file || "").trim();
+  const generic = !file || /^(index|master|playlist|manifest|live|stream)\.(m3u8|mpd)$/i.test(file);
+  if (!generic && NarrowcastTitle.normSpace(file).toLowerCase() !== title.toLowerCase()) parts.push(file);
+  return parts.join(" · ");
 }
 
 function fmtStreams(streams) {
@@ -180,11 +247,16 @@ async function renderStreams() {
     li.dataset.order = order;
     const tag = document.createElement("span"); tag.className = "tag"; tag.textContent = e.kind;
     const info = document.createElement("div"); info.className = "info";
-    const name = document.createElement("div"); name.className = "name"; name.textContent = streamDisplayName(e);
-    const host = document.createElement("div"); host.className = "host"; host.textContent = e.host || "";
+    const titleInfo = streamTitleInfo(e);
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = titleInfo.title;
+    name.title = titleInfo.title + (titleInfo.source ? " · source: " + titleInfo.source : "");
+    name.onclick = () => li.classList.toggle("expanded");
+    const host = document.createElement("div"); host.className = "host"; host.textContent = streamDetail(e, titleInfo.title);
     info.append(name, host);
     const btn = document.createElement("button"); btn.textContent = "Send";
-    btn.onclick = () => send(e.page ? { url: e.url, title: tab.title || e.file } : { url: e.url, stream: true, headers: e.headers, title: tab.title || e.file }, btn);
+    btn.onclick = () => send(e.page ? { url: e.url, title: titleInfo.title } : { url: e.url, stream: true, headers: e.headers, title: titleInfo.title }, btn);
     let status = null;
     if (!e.page && (e.kind === "HLS" || e.kind === "DASH")) {
       status = document.createElement("div");
@@ -230,7 +302,7 @@ document.addEventListener("click", async (ev) => {
   setTimeout(refreshTvs, 500);
 });
 
-$("sendPage").onclick = (ev) => send({ url: tab.url, title: tab.title }, ev.target);
+$("sendPage").onclick = (ev) => send({ url: tab.url, title: currentPageTitle() }, ev.target);
 $("subs").onchange = () => { subsChoice = $("subs").checked; };
 $("autoResume").onchange = async () => {
   autoResume = $("autoResume").checked;
@@ -249,6 +321,7 @@ $("rescan").onclick = async () => { say("Scanning for TVs…"); const r = await 
   autoResume = saved.autoresume === undefined ? true : !!saved.autoresume;
   $("autoResume").checked = autoResume;
   $("sendPage").disabled = !/^https?:/.test(tab.url || "");
+  pageMeta = await readPageMetadata();
   renderStreams();
   refreshSubs();
   chrome.storage.session.onChanged.addListener((changes) => {

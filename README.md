@@ -62,6 +62,7 @@ Rust would reduce process startup and memory use, and a single static binary wou
 ## Features
 
 - Detects HLS, DASH, progressive video, and audio in Chrome/Chromium tabs.
+- Extracts cleaner media titles from page metadata instead of relying only on raw tab titles.
 - Mirrors a Wayland screen through `wf-recorder` as MPEG-TS.
 - Streams a local webcam through v4l2/ffmpeg.
 - Opens URLs and dashboards directly in the Samsung Tizen browser.

@@ -94,7 +94,8 @@ li .quality { min-width: 30px; text-align: center; color: #c8f7dc; background: r
 li .quality.uhd { color: #f0c6ff; background: rgba(192, 132, 252, 0.13); }
 li .quality.sd { color: var(--muted); background: rgba(255,255,255,.055); }
 li .info { min-width: 0; }
-li .name { font-size: 12px; font-weight: 640; line-height: 1.22; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+li .name { font-size: 12px; font-weight: 640; line-height: 1.22; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; cursor: pointer; }
+li.expanded .name { display: block; -webkit-line-clamp: unset; max-height: none; white-space: normal; }
 li .host { color: var(--faint); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 li button { min-height: 27px; border: 0; background: rgba(37, 99, 235, .82); font-size: 11px; font-weight: 700; padding: 4px 9px; }
 li.bad { opacity: .52; }

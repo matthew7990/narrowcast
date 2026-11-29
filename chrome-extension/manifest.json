@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Narrowcast",
-  "version": "1.0",
+  "version": "1.1",
   "description": "Detects videos and streams in each tab and sends them to TVs on your local network.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmrgV/dc8nzaSb0hL4Fztx8yKPHTrhSTGgHADwNt94A2TJrAr5koNcKiiwXJsW+nKpO5bUEwxFp6JLwa0gsdKczFWR8UKje2unh9YnVe4gl/Go6ceNpcFso57LMNj5rdg6eGl+7jnnjfH9PguetS5URMTztUP86WdcejUx2gJISz+3qpkHf8cTwKs2km2yCS6JT3LAR+BElxS7dSoA2qwqXLdsdrE+FwUroEcyVQYNjozo2w7JqBWOLti2JORecu+suCEvuRSsFONckVfWsBTJ0F2HZOkUIweFtI9w0MluZu4eiY+/FiQBC8hTateDLpjh736wnXrZOUwtV7CrP/r2QIDAQAB",
   "permissions": [
@@ -9,6 +9,7 @@
     "nativeMessaging",
     "contextMenus",
     "tabs",
+    "scripting",
     "storage",
     "notifications"
   ],
