@@ -55,6 +55,10 @@ Measured on a real Samsung AU7 55 with a live HLS stream. These are reproducible
 - **Cannot improve indefinitely:** the first remote CDN request, redirects, live playlist timing, and the TV's internal buffer.
 - **Fallback preserved:** burned subtitles, separate audio, seek/resume, encrypted HLS, fMP4, byte-range playlists, discontinuities, and unknown codecs can still use ffmpeg.
 
+## Why not Rust?
+
+Rust would reduce process startup and memory use, and a single static binary would simplify distribution. It would not remove the measured bottlenecks: CDN round trips, live-segment timing, DLNA negotiation, TV buffering, or the ffmpeg fallback. The warm relay path is already shared memory plus local HTTP. A rewrite would mean reimplementing DLNA SOAP, HLS parsing, MPEG-TS validation, watchdog state, and native messaging for a small local-runtime gain. If a Rust or Go core happens later, it should be justified as a packaging/robustness change and benchmarked against one-shot CLI/native-probe overhead, not presented as a large cold-stream speedup.
+
 ## Features
 
 - Detects HLS, DASH, progressive video, and audio in Chrome/Chromium tabs.
@@ -78,26 +82,65 @@ Measured on a real Samsung AU7 55 with a live HLS stream. These are reproducible
 
 ## Install
 
+One command:
+
 ```bash
-git clone https://github.com/matthew7990/narrowcast.git
-cd narrowcast
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/matthew7990/narrowcast/main/install.sh | bash
 ```
 
-Load the extension:
+The installer downloads the current source archive, installs `tvcast` and `tvcast-host` in `~/.local/bin`, copies the extension to `~/.local/share/tvcast/chrome-extension`, and registers the native-messaging bridge for Chrome/Chromium.
+
+If you prefer to inspect the script first:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/matthew7990/narrowcast/main/install.sh -o /tmp/narrowcast-install.sh
+less /tmp/narrowcast-install.sh
+bash /tmp/narrowcast-install.sh
+```
+
+Then check the installation:
+
+```bash
+tvcast doctor
+```
+
+Load the extension once:
 
 1. Open `chrome://extensions`.
 2. Enable **Developer mode**.
 3. Choose **Load unpacked**.
 4. Select `~/.local/share/tvcast/chrome-extension`.
 
-The install path is intentionally unchanged in this release so existing native-messaging registration continues to work.
+Chrome deliberately does not allow local extensions to be installed silently. That browser step is the one manual part of installation. The extension has a stable key, so its ID remains compatible with the native bridge.
+
+To update later, rerun the same install command and reload the extension from `chrome://extensions`. The install path intentionally remains `tvcast` in this release so existing native-messaging registration continues to work.
+
+### From a checkout
+
+```bash
+git clone https://github.com/matthew7990/narrowcast.git
+cd narrowcast
+./install.sh
+```
+
+### Uninstall
+
+```bash
+tvcast-uninstall
+```
+
+From a source checkout you can also run `./uninstall.sh`.
+
+This removes the binaries, extension copy, and native-messaging registration. It keeps playback state, logs, subtitles, and TV registrations under `~/.local/state/tvcast` unless you remove that directory yourself.
 
 ## Usage
 
 ```bash
 # Discover TVs
 tvcast scan
+
+# Check installation
+tvcast doctor
 
 # Current TV state
 tvcast status
@@ -131,6 +174,7 @@ chrome-extension/     Manifest V3 extension
 native-messaging/     Native host manifest
 assets/               Cover and visual assets
 tests/                Regression and local end-to-end tests
+uninstall.sh          Remove installed binaries, extension, and registration
 ```
 
 ## Security and privacy

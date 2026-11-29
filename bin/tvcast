@@ -14,6 +14,7 @@ Samsung remote API. Only the Python standard library is used.
   tvcast volume <0-100|+N|-N>     set or nudge the volume
   tvcast mute
   tvcast status [--json]          everything the menu bar needs, in one call
+  tvcast doctor                   check the local installation
   tvcast power on|off             wake-on-LAN / power key
   tvcast key <KEY_...>            remote control key (KEY_HOME, KEY_UP, ...)
   tvcast app <youtube|netflix|prime|disney|browser|id>
@@ -44,6 +45,7 @@ import random
 import re
 import secrets
 import select
+import shutil
 import socket
 import ssl
 import struct
@@ -2270,6 +2272,56 @@ def cmd_list(a):
     cmd_status(a)
 
 
+def cmd_doctor(a):
+    """Check the installation pieces a new user is most likely to miss."""
+    failures = 0
+
+    def check(ok, name, detail="", required=True):
+        nonlocal failures
+        if ok:
+            state = "ok"
+        elif required:
+            state = "missing"
+            failures += 1
+        else:
+            state = "warn"
+        print("[%-7s] %-24s %s" % (state, name, detail))
+
+    check(sys.version_info >= (3, 10), "python", sys.version.split()[0])
+    for tool, required in (("ffmpeg", True), ("ffprobe", True), ("yt-dlp", False)):
+        path = shutil.which(tool)
+        note = path or ("optional; page URLs will not resolve" if tool == "yt-dlp" else "not found")
+        check(bool(path), tool, note, required)
+
+    ext_manifest = os.path.expanduser("~/.local/share/tvcast/chrome-extension/manifest.json")
+    if os.path.isfile(ext_manifest):
+        try:
+            data = json.load(open(ext_manifest))
+            detail = "%s v%s" % (data.get("name", "extension"), data.get("version", "?"))
+        except Exception:
+            detail = ext_manifest
+        check(True, "extension files", detail, required=False)
+    else:
+        check(False, "extension files", "run install.sh", required=False)
+
+    native_files = [
+        os.path.expanduser("~/.config/google-chrome/NativeMessagingHosts/com.matthew.tvcast.json"),
+        os.path.expanduser("~/.config/chromium/NativeMessagingHosts/com.matthew.tvcast.json"),
+    ]
+    present = [x for x in native_files if os.path.isfile(x)]
+    check(bool(present), "native messaging", "%d browser registration(s)" % len(present), required=False)
+    check(port_open("127.0.0.1", SERVER_PORT), "local relay",
+          "running on port %d" % SERVER_PORT if port_open("127.0.0.1", SERVER_PORT) else "not running; starts on demand",
+          required=False)
+    count = len(tvs().get("tvs", []))
+    check(count > 0, "known TVs", "%d known; run `tvcast scan` if empty" % count, required=False)
+
+    if failures:
+        print("doctor: %d required component(s) missing" % failures)
+        sys.exit(1)
+    print("doctor: ready")
+
+
 def cmd_simple(action):
     def run(a):
         for tv in targets(a):
@@ -2592,6 +2644,7 @@ def main():
     add("scan", lambda a: scan())
     add("list", cmd_list, flag("--json", action="store_true"))
     add("status", cmd_status, flag("--json", action="store_true"))
+    add("doctor", cmd_doctor)
     add("play", cmd_play, pos("target"), flag("--title"), flag("--header", action="append", default=[]),
         flag("--stream", action="store_true", help="the link is a raw media stream, do not run yt-dlp"),
         flag("--subs", help="local .srt subtitle or URL for the TV"),
